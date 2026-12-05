@@ -8,10 +8,10 @@ import uvicorn
 import httpx
 from anthropic import AsyncAnthropic
 
-from agents.agent_orchestrator import AgentOrchestrator
 from agents.chat_workflow import ChatWorkflow
+from agents.runtime import AgentRuntime
 from tau2.domains.retail.environment import get_environment
-from evaluation.retail import catalog
+from evaluation.retail import HANDOFF_TOOL, catalog
 from evaluation.chroma import connect, database_name
 from evaluation.meter import MeteredClient
 from memory.conversation_memory import MemoryManager
@@ -28,15 +28,6 @@ async def runtime(directory, call_limit):
         client = MeteredClient(AsyncAnthropic(**client_cfg), directory / "usage.sqlite3", "system", call_limit)
         stack.push_async_callback(client.close)
         environment = get_environment()
-        orchestrator = AgentOrchestrator(**cfg)
-        original_clients = {agent._client for pool in orchestrator._pool.values() for agent in pool}
-        original_clients.add(orchestrator._intent_recognizer.client)
-        for original in original_clients:
-            await original.close()
-        orchestrator._intent_recognizer.client = client
-        for pool in orchestrator._pool.values():
-            for agent in pool:
-                agent._client = client
         database = database_name(directory)
         chroma = await asyncio.to_thread(connect, database, create=True)
         prefix = f"eval:{directory.parent.name}:{directory.name}:"
@@ -48,23 +39,24 @@ async def runtime(directory, call_limit):
         memory._client = client
         memory.problem_records._client = client
         await memory._redis.ping()
-        manager = MCPToolManager(instructions=environment.policy)
-        manager.mcp_client = ToolMCPClient(llm_config=cfg, log_dir=directory,
+        manager = MCPToolManager(ToolMCPClient(llm_config=cfg, log_dir=directory,
             catalog=catalog(environment), server_args=["-m", "evaluation.retail"],
-            server_env={"ECHOMIND_EVAL_DIR": str(directory), "TAU2_DATA_DIR": os.environ["TAU2_DATA_DIR"]})
+            server_env={"ECHOMIND_EVAL_DIR": str(directory), "TAU2_DATA_DIR": os.environ["TAU2_DATA_DIR"]}))
         stack.push_async_callback(manager.close)
-        await manager.mcp_client.start()
-        manager.attach_mcp(manager.mcp_client)
-        orchestrator.set_tool_manager(manager)
-        workflow = ChatWorkflow(memory, orchestrator, directory / "checkpoints.sqlite3")
+        await manager.start()
+        # τ² 没有知识库工具，researcher 不会被提供；业务规则使用官方 policy，不加载 Skills。
+        agents = AgentRuntime(client, cfg["model"], manager, policy=environment.policy,
+                              handoff_tools=(HANDOFF_TOOL,))
+        workflow = ChatWorkflow(memory, agents, directory / "checkpoints.sqlite3")
         stack.push_async_callback(workflow.close)
         await workflow.start()
         # Each evaluation runs in a separate worker process. Bind the existing routes.
-        api._workflow, api._memory, api._orchestrator, api._tool_manager = workflow, memory, orchestrator, manager
+        api._workflow, api._memory, api._runtime, api._tool_manager = workflow, memory, agents, manager
         endpoint = await stack.enter_async_context(serve_http(api.app))
         http = await stack.enter_async_context(httpx.AsyncClient(base_url=endpoint, timeout=300))
         yield http, workflow, {"redis_prefix": prefix, "chroma_database": database,
             "http_endpoint": endpoint, "model": cfg["model"], "system_call_limit": call_limit,
+            "turn_llm_budget": agents.turn_llm_budget,
             "policy": environment.policy, "tools": sorted(catalog(environment))}
         if workflow._background:
             await asyncio.gather(*list(workflow._background))

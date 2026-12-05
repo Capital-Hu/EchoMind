@@ -1,4 +1,4 @@
-"""跨 Agent 共用的问题处理记录；按用户和会话隔离，独立于聊天压缩保存。"""
+"""多个 Agent 共用的问题处理记录；按用户和会话隔离，独立于聊天压缩保存。"""
 import asyncio
 import copy
 import json
@@ -36,7 +36,7 @@ def render_problem_record(record: Dict[str, Any]) -> str:
         return ""
     view = {key: record.get(key) for key in (
         "title", "status", "domain", "facts", "taken_steps", "feedback",
-        "suggestions", "unresolved", "next_step", "last_agent",
+        "suggestions", "unresolved", "next_step", "last_agents",
     )}
     limits = {"facts": 4, "taken_steps": MAX_ITEMS, "feedback": 3, "suggestions": 3}
     for key, count in limits.items():
@@ -168,21 +168,16 @@ class ProblemRecordManager:
             # 失败时不把旧问题盲目塞给新问题；数据库中的原记录不变。
             return RecordResult(error="问题处理记录本轮未更新，原记录已保留")
 
-    async def finish(self, user_id: str, conv_id: str, record: Dict[str, Any],
-                     reply: str, agent: str, agents: Optional[List[str]] = None,
-                     *, tool_traces: Optional[List[Dict[str, Any]]] = None,
-                     request_id: Optional[str] = None) -> RecordResult:
+    async def finish(self, user_id: str, conv_id: str, record: Dict[str, Any], reply: str, agents: List[str],
+                     *, tool_traces: List[Dict[str, Any]], request_id: Optional[str] = None) -> RecordResult:
         if not record:
             return RecordResult()
         updated = copy.deepcopy(record)
         updated["last_reply"] = _text(reply, 2000)
         updated["last_reply_truncated"] = len(reply) > 2000
-        updated["last_agent"] = _text(agent, 50)
-        updated["agent_history"] = list(dict.fromkeys(
-            updated.get("agent_history", []) + [agent] + (agents or [])
-        ))[-8:]
+        updated["last_agents"] = list(dict.fromkeys(agents))
         evidence = {item["call_id"]: item for item in updated.get("verified_facts", [])}
-        for trace in tool_traces or []:
+        for trace in tool_traces:
             item = self._tool_fact(trace, user_id, conv_id, request_id, updated["turn_count"])
             if item:
                 evidence[item["call_id"]] = item
@@ -323,7 +318,7 @@ next_step 只写待澄清信息或等待反馈，不编造已执行操作。每�
             "format_version": 1, "problem_id": str(uuid.uuid4()),
             "created_at": now, "turn_count": 0, "facts": [], "taken_steps": [],
             "feedback": [], "suggestions": [], "verified_facts": [],
-            "agent_history": [], "last_reply": "", "last_agent": "",
+            "last_reply": "", "last_agents": [],
         }
         turn = record["turn_count"] + 1
         # 上一轮建议只能写入所属的旧问题，切换话题时不带入。

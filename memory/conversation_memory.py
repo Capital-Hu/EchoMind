@@ -27,7 +27,7 @@ import redis.asyncio as redis
 from anthropic import AsyncAnthropic
 
 from core.llm_utils import extract_text_content, get_max_tokens
-from memory.problem_record import ProblemRecordManager, render_problem_record
+from memory.problem_record import ProblemRecordManager
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +53,6 @@ class MemoryContext:
     relevant_history: List[str]       # 情景记忆：语义相关的历史片段
     user_profile:     Dict[str, Any]  # 用户画像：偏好、常用实体
     summary:          str             # 当前会话摘要（压缩后）
-    problem_record: Dict[str, Any] = field(default_factory=dict)
 
     @staticmethod
     def _clean(text: str) -> str:
@@ -61,20 +60,14 @@ class MemoryContext:
         return text.encode("utf-8", errors="ignore").decode("utf-8")
 
     def to_prompt_text(self) -> str:
-        """将记忆上下文格式化为 LLM 可用的文本。"""
+        """摘要、相关历史和用户画像；最近对话作为真实多轮消息单独传给模型。"""
         parts = []
         if self.summary:
             parts.append(f"[会话摘要]\n{self._clean(self.summary)}")
         if self.relevant_history:
             parts.append("[相关历史]\n" + "\n".join(f"- {self._clean(h)}" for h in self.relevant_history[:3]))
         if self.user_profile:
-            parts.append(f"[用户画像]\n{json.dumps(self.user_profile, ensure_ascii=True)}")
-        if self.problem_record:
-            parts.append(render_problem_record(self.problem_record))
-        if self.recent_messages:
-            parts.append("[最近对话]")
-            for m in self.recent_messages:
-                parts.append(f"{m.role.value}: {self._clean(m.content)}")
+            parts.append(f"[用户画像]\n{json.dumps(self.user_profile, ensure_ascii=False)}")
         return "\n\n".join(parts)
 
 

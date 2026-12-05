@@ -154,10 +154,10 @@ class BusinessStore:
     def _eligible_item(self, db, args, context):
         order = self._owned_order(db, args["order_id"], context)
         if order["status"] not in {"delivered", "completed"} or not order["delivered_at"]:
-            raise ValueError("订单尚未签收，不能准备退货；可记录交接申请")
+            raise ValueError("订单尚未签收，签收后才能申请退货")
         age = now() - datetime.fromisoformat(order["purchased_at"])
         if age < timedelta(0) or age > timedelta(days=7):
-            raise ValueError("订单不在购买后7天的自助退货期内；质量问题需要人工核实，请使用交接工具")
+            raise ValueError("订单已超出购买后 7 天的自助退货期，不能自助退货")
         item = next((row for row in self._items(db, order["order_id"]) if row["item_id"] == args["item_id"]), None)
         if item is None:
             raise ValueError("该商品明细不属于当前订单")

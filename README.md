@@ -2,22 +2,25 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-An AI customer support system with specialized agents, persistent conversation memory, and real tool execution. Built with FastAPI, LangGraph, Redis, ChromaDB, and the MCP Python SDK.
+A multi-agent AI customer support system with persistent conversation memory, and real tool execution. Built with FastAPI, LangGraph, Redis, ChromaDB, and the MCP Python SDK.
 
 ## What it does
 
-- **Routes requests** to general, technical, and billing agents, with Markdown Skills for business instructions.
+- **Runs a real multi-agent loop**: a concierge agent talks to the user and delegates self-contained tasks to an investigator (orders, customers, products) and a researcher (knowledge base). Sub-agents run in parallel with isolated context and read-only tools.
+- **Gates writes with a reviewer**: returns and human handoffs are checked by a reviewer agent against the dialogue and data before they execute. A handoff needs the user's request or consent; rejections go back to the concierge.
+- **Loads Skills on demand**: each role sees a catalog of Markdown Skills and loads full rules through a `load_skill` tool.
 - **Remembers context** through Redis working memory, ChromaDB conversation summaries and user profiles, and SQLite problem records.
-- **Calls tools** through a separate MCP process. Agents choose when to search knowledge, inspect orders, prepare returns, or record handoffs.
+- **Calls tools** through a separate MCP process that enforces per-role scopes, so each agent can only call the tools its role allows.
 - **Searches knowledge** with query rewriting, vector and BM25 retrieval, RRF fusion, and LLM reranking.
 - **Resumes conversations** from LangGraph SQLite checkpoints, with request IDs for retries and recorded tool traces.
 - **Evaluates retail tasks** using a pinned official τ²-bench version, with a web interface for runs, progress, and results.
 
 ```text
 HTTP /chat or CLI
-  → LangGraph workflow: memory → problem record → intent → agent
-  → Model-selected tools → MCP server → knowledge / business SQLite
-  → Reply, tool traces, memory updates, and checkpoints
+  → LangGraph workflow: memory → problem record → agents → save
+  → concierge ─ delegate ─▶ investigator / researcher (parallel, read-only)
+       └─ write tool ─▶ reviewer ─▶ MCP server (role scopes) → business SQLite
+  → Reply, agent runs, tool traces, memory updates, and checkpoints
 ```
 
 ## Quick start
@@ -61,7 +64,7 @@ curl -X POST http://localhost:8000/chat \
   -d '{"message":"How can I check my order?","user_id":"u1001","conv_id":"demo-chat","client_request_id":"message-1"}'
 ```
 
-Keep `user_id` and `conv_id` for follow-up messages. Use a new `client_request_id` for each new message, and reuse it when retrying that same message. Responses include the reply, routing information, workflow progress, and tool traces.
+Keep `user_id` and `conv_id` for follow-up messages. Use a new `client_request_id` for each new message, and reuse it when retrying that same message. Responses include the reply, the agent runs (who delegated what, reviewer decisions), token usage, workflow progress, and tool traces.
 
 Upload sample knowledge:
 

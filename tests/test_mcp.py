@@ -10,22 +10,19 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import mcp.types as types
-from agents.agent_orchestrator import GeneralAgent, Request
 from tooling.mcp_client import ToolMCPClient, MCPProtocolError, MCPTransportError
 from tooling.tool_manager import MCPToolManager
 from tooling.mcp_protocol import CATALOG
-from test_tool_calling import model_response, tool_call
 
-CONTEXT = {"user_id": "test-user", "conv_id": "chat", "request_id": "mcp-1", "agent_type": "general"}
+CONTEXT = {"user_id": "test-user", "conv_id": "chat", "request_id": "mcp-1", "agent_type": "researcher"}
 
 
 class MCPTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.client = self.make_client()
-        await self.client.start()
-        self.manager = MCPToolManager()
-        self.manager.attach_mcp(self.client)
+        self.manager = MCPToolManager(self.make_client())
+        await self.manager.start()
+        self.client = self.manager.mcp_client
 
     def make_client(self, **kwargs):
         return ToolMCPClient(log_dir=self.temp.name, startup_timeout=5, call_timeout=3,
@@ -45,8 +42,9 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["receipt"]["request_id"], CONTEXT["request_id"])
         self.assertEqual(self.client.status()["server_name"], "echomind-tools")
         self.assertEqual({t.name for t in self.client.tools}, set(CATALOG))
-        self.assertEqual({t["name"] for t in self.manager.definitions("general")},
-                         {name for name, policy in CATALOG.items() if "general" in policy.scopes})
+        for role in ("concierge", "investigator", "researcher", "reviewer"):
+            self.assertEqual({t["name"] for t in self.manager.definitions(role)},
+                             {name for name, policy in CATALOG.items() if role in policy.scopes})
         self.assertTrue((await self.client.check_status())["connected"])
 
     async def test_server_rejects_admin_tools_from_chat_scope(self):
@@ -54,6 +52,17 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["success"])
         self.assertFalse(result["executed"])
         self.assertEqual(result["execution_status"], "rejected")
+
+    async def test_server_enforces_role_scopes_even_when_manager_is_bypassed(self):
+        cases = [("return_submit", {"preparation_id": "PREP-X"}, role) for role in ("investigator", "researcher", "reviewer")]
+        cases += [("order_list", {}, "concierge"), ("knowledge_search", {"query": "x"}, "concierge"),
+                  ("knowledge_search", {"query": "x"}, "investigator")]
+        for name, args, role in cases:
+            with self.subTest(tool=name, role=role):
+                result = await self.client.call(name, args, {**CONTEXT, "agent_type": role})
+                self.assertFalse(result["executed"])
+                self.assertEqual(result["execution_status"], "rejected")
+                self.assertIn("不允许", result["error"])
 
     async def test_server_validates_params_even_when_client_manager_is_bypassed(self):
         for args in ({"query": "x", "top_k": True}, {"query": "x", "top_k": 0},
@@ -94,15 +103,12 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["receipt"]["request_id"], f"r{i}")
             self.assertEqual(result["receipt"]["user_id"], f"user-{i}")
 
-    async def test_model_loop_reports_stdio_receipt_and_server_audit(self):
-        model = SimpleNamespace(messages=SimpleNamespace(create=AsyncMock(side_effect=[model_response(tool_call()), model_response()])))
-        result = await GeneralAgent(model, "test", tool_manager=self.manager).handle(Request(
-            "退款规则是什么", "test-user", "chat", request_id="native-mcp"))
-        trace = result.tool_traces[0]
+    async def test_manager_call_reports_stdio_receipt_and_server_audit(self):
+        result = await self.manager.call("knowledge_search", {"query": "退款规则"},
+                                         {**CONTEXT, "request_id": "native-mcp", "tool_use_id": "t1"})
         self.assertTrue(result.success)
-        self.assertEqual(trace["transport"], "stdio")
-        self.assertNotEqual(trace["receipt"]["server_pid"], os.getpid())
-        self.assertEqual(trace["receipt"]["tool_use_id"], "t1")
+        self.assertNotEqual(result.receipt["server_pid"], os.getpid())
+        self.assertEqual(result.receipt["tool_use_id"], "t1")
         rows = [json.loads(line) for line in (Path(self.temp.name) / "mcp-tools.jsonl").read_text().splitlines()]
         received = [row for row in rows if row["event"] == "received"]
         self.assertEqual(received[0]["context"]["request_id"], "native-mcp")
@@ -116,10 +122,22 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["execution_status"], "failed")
         self.assertTrue((await self.call())["success"])
 
+    async def test_business_refusals_are_not_failures_and_never_open_the_breaker(self):
+        context = {**CONTEXT, "user_id": "u1001", "agent_type": "investigator"}
+        for i in range(6):
+            result = await self.manager.call("order_get", {"order_id": "ORD-NOT-MINE"},
+                                             {**context, "request_id": f"refuse-{i}"}, use_cache=False)
+            self.assertFalse(result.success)
+            self.assertTrue(result.executed)
+            self.assertEqual(result.execution_status, "refused")
+            self.assertEqual(result.error, "未找到当前用户的该订单")
+        stats = self.manager.get_stats()["order_get"]
+        self.assertEqual((stats["total"], stats["refused"], stats["success_rate"]), (6, 6, 1.0))
+        self.assertEqual(stats["circuit_state"], "closed")
+
     async def test_process_exit_is_unknown_and_never_runs_a_local_fallback(self):
         result = await self.manager.call("knowledge_search", {"query": "__exit__"}, CONTEXT)
         self.assertFalse(result.success)
-        self.assertEqual(result.transport, "stdio")
         self.assertEqual(result.execution_status, "unknown")
         self.assertFalse((await self.client.check_status())["connected"])
 

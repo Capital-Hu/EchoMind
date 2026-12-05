@@ -46,11 +46,11 @@ class ProblemRecordFixture(unittest.IsolatedAsyncioTestCase):
 class ProblemRecordTests(ProblemRecordFixture):
     def tool_trace(self, **changes):
         trace = {
-            "tool_name": "order_get", "tool_use_id": "tool-1", "agent_type": "billing",
+            "tool_name": "order_get", "tool_use_id": "tool-1", "agent_type": "investigator",
             "input": {"order_id": "ORD-DEMO-1001"}, "success": True,
             "executed": True, "cached": False, "execution_status": "succeeded", "transport": "stdio",
             "result": {"success": True, "data": {"order": {"status": "delivered"}}, "error": ""},
-            "receipt": {"tool_name": "order_get", "tool_use_id": "tool-1", "agent_type": "billing",
+            "receipt": {"tool_name": "order_get", "tool_use_id": "tool-1", "agent_type": "investigator",
                         "call_id": "mcp-1", "request_id": "r1", "user_id": "user", "conv_id": "chat",
                         "server_pid": 123, "transport": "stdio", "completed_at": "2026-10-31T22:00:00+00:00"},
         }
@@ -60,7 +60,7 @@ class ProblemRecordTests(ProblemRecordFixture):
     async def test_tool_facts_keep_original_result_and_separate_user_claims_and_reply(self):
         record = await self.begin()
         trace = self.tool_trace()
-        result = await self.manager.finish("user", "chat", record, "退款已经到账了", "billing",
+        result = await self.manager.finish("user", "chat", record, "退款已经到账了", ["investigator", "concierge"],
                                            tool_traces=[trace], request_id="r1")
         fact = result.record["verified_facts"][0]
         self.assertEqual(fact["data"], trace["result"]["data"])
@@ -71,7 +71,7 @@ class ProblemRecordTests(ProblemRecordFixture):
         restarted = ProblemRecordStore(self.path).active("user", "chat")
         self.assertEqual(restarted["verified_facts"], result.record["verified_facts"])
         # finish 节点写入后重跑不会重复保存同一次 MCP 结果。
-        replay = await self.manager.finish("user", "chat", restarted, "回复", "billing",
+        replay = await self.manager.finish("user", "chat", restarted, "回复", ["investigator", "concierge"],
                                            tool_traces=[trace], request_id="r1")
         self.assertEqual(len(replay.record["verified_facts"]), 1)
 
@@ -88,13 +88,13 @@ class ProblemRecordTests(ProblemRecordFixture):
             cases.append({"receipt": receipt})
         for changes in cases:
             with self.subTest(changes=changes):
-                result = await self.manager.finish("user", "chat", record, "声称成功", "billing",
+                result = await self.manager.finish("user", "chat", record, "声称成功", ["investigator", "concierge"],
                     tool_traces=[self.tool_trace(**changes)], request_id="r1")
                 self.assertEqual(result.record["verified_facts"], [])
 
     async def test_record_model_cannot_write_tool_facts_and_topic_change_does_not_carry_them(self):
         record = await self.begin()
-        await self.manager.finish("user", "chat", record, "已查询", "billing",
+        await self.manager.finish("user", "chat", record, "已查询", ["investigator", "concierge"],
                                   tool_traces=[self.tool_trace()], request_id="r1")
         self.client.messages.create.return_value = response(delta(
             relation="continue", verified_facts=[{"data": "伪造已到账"}],
@@ -115,7 +115,7 @@ class ProblemRecordTests(ProblemRecordFixture):
             trace = self.tool_trace(result={"success": True, "data": {"content": "长资料" * 9000}, "error": ""})
             trace["receipt"]["call_id"] = f"mcp-{index}"
             traces.append(trace)
-        result = await self.manager.finish("user", "chat", record, "回复", "billing", tool_traces=traces, request_id="r1")
+        result = await self.manager.finish("user", "chat", record, "回复", ["investigator", "concierge"], tool_traces=traces, request_id="r1")
         self.assertFalse(result.error)
         self.assertEqual(len(result.record["verified_facts"]), 12)
         fact = result.record["verified_facts"][0]
@@ -133,7 +133,7 @@ class ProblemRecordTests(ProblemRecordFixture):
             trace = self.tool_trace(input={"query": "查询" * 1000}, result={"success": True, "data": {"content": "内容" * 3000}})
             trace["receipt"]["call_id"] = f"mcp-{index}"
             traces.append(trace)
-        result = await self.manager.finish("user", "chat", record, "回复", "billing", tool_traces=traces, request_id="r1")
+        result = await self.manager.finish("user", "chat", record, "回复", ["investigator", "concierge"], tool_traces=traces, request_id="r1")
         self.assertFalse(result.error)
         self.assertLess(len(json.dumps(result.record, ensure_ascii=False).encode("utf-8")), 128000)
         self.assertEqual(result.record["verified_facts"][-1]["call_id"], "mcp-11")
@@ -148,14 +148,14 @@ class ProblemRecordTests(ProblemRecordFixture):
 
     async def test_assistant_suggestion_is_not_a_user_attempt(self):
         record = await self.begin()
-        saved = await self.manager.finish("user", "chat", record, "请尝试重启应用。", "technical")
+        saved = await self.manager.finish("user", "chat", record, "请尝试重启应用。", ["concierge"], tool_traces=[])
         self.assertEqual(saved.record["taken_steps"], [])
         self.assertEqual(saved.record["last_reply"], "请尝试重启应用。")
         self.assertEqual(saved.record["status"], "awaiting_user")
 
     async def test_feedback_records_tried_method_and_passes_it_to_the_next_agent(self):
         record = await self.begin()
-        await self.manager.finish("user", "chat", record, "请尝试重启应用。", "technical")
+        await self.manager.finish("user", "chat", record, "请尝试重启应用。", ["concierge"], tool_traces=[])
         self.client.messages.create.return_value = response(delta(
             relation="continue", facts=[],
             taken_steps=[{"action": "重启应用", "result": "failed", "evidence": "重启应用后还是不行"}],
@@ -170,12 +170,13 @@ class ProblemRecordTests(ProblemRecordFixture):
         prompt = render_problem_record(continued.record)
         self.assertIn("重启应用", prompt)
         self.assertIn("failed", prompt)
-        saved = await self.manager.finish("user", "chat", continued.record, "继续核对账户状态。", "general")
-        self.assertEqual(saved.record["agent_history"], ["technical", "general"])
+        saved = await self.manager.finish("user", "chat", continued.record, "继续核对账户状态。",
+                                          ["concierge", "investigator", "concierge"], tool_traces=[])
+        self.assertEqual(saved.record["last_agents"], ["concierge", "investigator"])
 
     async def test_new_topic_keeps_old_record_without_mixing_steps(self):
         old = await self.begin()
-        await self.manager.finish("user", "chat", old, "请尝试重启应用。", "technical")
+        await self.manager.finish("user", "chat", old, "请尝试重启应用。", ["concierge"], tool_traces=[])
         self.client.messages.create.return_value = response(delta(
             title="退款咨询", domain="billing", facts=[{"text": "用户申请退款", "evidence": "我要退款"}],
             previous_suggestions=[{"text": "重启应用", "evidence": "请尝试重启应用。"}],
@@ -244,16 +245,9 @@ class ProblemRecordTests(ProblemRecordFixture):
             relation="continue", status="handoff_requested", status_evidence="我要人工", facts=[],
         ))
         result = await self.manager.prepare("user", "chat", "我要人工")
-        saved = await self.manager.finish("user", "chat", result.record, "建议联系人工客服。", "general")
+        saved = await self.manager.finish("user", "chat", result.record, "建议联系人工客服。", ["concierge"], tool_traces=[])
         self.assertEqual(saved.record["status"], "handoff_requested")
         self.assertNotIn("handoff_completed", saved.record)
-
-    async def test_supporting_agents_are_included_in_the_record(self):
-        record = await self.begin()
-        result = await self.manager.finish(
-            "user", "chat", record, "联合处理建议。", "technical", ["technical", "billing"],
-        )
-        self.assertEqual(result.record["agent_history"], ["technical", "billing"])
 
     async def test_greeting_does_not_create_or_overwrite_a_problem(self):
         before = await self.begin()
@@ -283,7 +277,7 @@ class ProblemRecordTests(ProblemRecordFixture):
     async def test_finish_storage_failure_preserves_prepared_record(self):
         before = await self.begin()
         with patch.object(self.manager.store, "save", side_effect=RuntimeError("disk unavailable")):
-            result = await self.manager.finish("user", "chat", before, "请重启。", "technical")
+            result = await self.manager.finish("user", "chat", before, "请重启。", ["concierge"], tool_traces=[])
         self.assertTrue(result.error)
         self.assertEqual(self.manager.store.active("user", "chat"), before)
 
@@ -309,47 +303,6 @@ class ProblemRecordTests(ProblemRecordFixture):
             result = await self.manager.prepare("user", "chat", text)
         self.assertEqual(len(result.record["taken_steps"]), 12)
         self.assertLess(len(render_problem_record(result.record)), 6500)
-
-
-class ProblemRecordApiTests(ProblemRecordFixture):
-    async def test_chat_injects_record_and_returns_the_saved_agent_reply(self):
-        import api.main as api
-        from agents.agent_orchestrator import AgentType, OrchestratorResult
-        from core.intent_recognizer import IntentCategory, UrgencyLevel
-        from memory.conversation_memory import MemoryContext, MemoryManager
-        from agents.chat_workflow import ChatWorkflow
-
-        memory = MemoryManager.__new__(MemoryManager)
-        memory._turn_locks = {}
-        memory.problem_records = self.manager
-        memory.get_context = AsyncMock(return_value=MemoryContext([], [], {}, ""))
-        memory.add_message = AsyncMock()
-        memory.save_exchange_once = AsyncMock(return_value=True)
-        memory.update_profile = AsyncMock()
-        intent = SimpleNamespace(intent=IntentCategory.TECHNICAL_LOGIN, intent_group="technical",
-                                 urgency=UrgencyLevel.LOW, confidence=0.9, entities={}, source_scores={})
-        orchestrator = SimpleNamespace(
-            recognize_intent=AsyncMock(return_value=intent),
-            run=AsyncMock(return_value=OrchestratorResult(
-                request_id="test", response="请尝试重启应用。", agent_type=AgentType.TECHNICAL,
-                intent=IntentCategory.TECHNICAL_LOGIN,
-            )),
-        )
-        workflow = ChatWorkflow(memory, orchestrator, path=Path(self.temp.name) / "checkpoints.sqlite3")
-        try:
-            with patch.object(api, "_memory", memory), patch.object(api, "_workflow", workflow):
-                result = await api.chat(api.ChatRequest(user_id="user", conv_id="chat", message="我无法登录"))
-                viewed = await api.problem_records(user_id="user", conv_id="chat")
-        finally:
-            await workflow.close()
-        self.assertIn("[问题处理记录]", orchestrator.run.call_args.args[0].context)
-        history = orchestrator.recognize_intent.call_args.kwargs["history"]
-        self.assertIn("登录失败", history[0]["content"])
-        self.assertEqual(result.problem_record["last_agent"], "technical")
-        self.assertEqual(result.problem_record["last_reply"], "请尝试重启应用。")
-        self.assertEqual(viewed["records"][0]["problem_id"], result.problem_record["problem_id"])
-        self.assertFalse(result.problem_record_error)
-        await asyncio.sleep(0)  # 让画像替身后台任务结束。
 
 
 if __name__ == "__main__":

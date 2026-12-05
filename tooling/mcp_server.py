@@ -38,7 +38,7 @@ def build_server(knowledge, business, token, audit_path, *, catalog=CATALOG):
 
     async def call_tool(request):
         name, arguments = request.params.name, request.params.arguments
-        context, public_context, executed, data, error, unknown = {}, {}, False, None, "", False
+        context, public_context, executed, data, error, unknown, refused = {}, {}, False, None, "", False, False
         started = time.monotonic()
         reranked, retrievals = False, []
         try:
@@ -59,6 +59,8 @@ def build_server(knowledge, business, token, audit_path, *, catalog=CATALOG):
                 data = data.data
         except (ValidationError, ValueError, PermissionError) as ex:
             error = str(ex.message if isinstance(ex, ValidationError) else ex)
+            # 执行后抛出的 ValueError 是业务规则拒绝（如超出退货期），服务本身正常。
+            refused = executed and isinstance(ex, ValueError) and not isinstance(ex, ValidationError)
         except asyncio.TimeoutError:
             error = "工具服务执行超时，执行结果未确认，请勿自动重复写操作"
             unknown = True
@@ -68,7 +70,8 @@ def build_server(knowledge, business, token, audit_path, *, catalog=CATALOG):
         elapsed = round((time.monotonic() - started) * 1000, 1)
         receipt = {"server_pid": os.getpid(), "tool_name": name, "transport": "stdio", **public_context,
                    "completed_at": datetime.now(timezone.utc).isoformat()}
-        state = "unknown" if unknown else "rejected" if not executed else "failed" if error else "succeeded"
+        state = ("unknown" if unknown else "rejected" if not executed else "refused" if refused
+                 else "failed" if error else "succeeded")
         payload = {"success": not bool(error), "data": data, "error": error, "executed": executed, "execution_status": state,
                    "reranked": reranked, "retrievals": retrievals,
                    "receipt": receipt, "latency_ms": elapsed}

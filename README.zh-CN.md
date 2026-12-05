@@ -2,22 +2,25 @@
 
 [English](README.md) · **简体中文**
 
-一个具备多 Agent 路由、持久化对话记忆和真实工具调用的 AI 客服系统，基于 FastAPI、LangGraph、Redis、ChromaDB 和 MCP Python SDK 构建。
+一个多 Agent 协作、具备持久化对话记忆和真实工具调用的 AI 客服系统，基于 FastAPI、LangGraph、Redis、ChromaDB 和 MCP Python SDK 构建。
 
 ## 核心能力
 
-- **请求路由**：由通用、技术和账单 Agent 处理请求，通过 Markdown Skills 加载业务规则。
+- **多 Agent 协作**：前台 concierge 与用户对话，把自包含任务委派给 investigator（订单、客户、商品）和 researcher（知识库）；子 Agent 上下文隔离、只读、可并发执行。
+- **写操作审核**：退货和人工交接执行前由 reviewer Agent 对照对话和数据审核；转人工必须是用户主动要求或明确同意，不通过则把理由退回给前台。
+- **按需加载 Skills**：各角色在 system prompt 中只看到 Skills 目录，需要时通过 `load_skill` 工具读取全文。
 - **上下文记忆**：Redis 保存工作记忆，ChromaDB 保存会话摘要和用户画像，SQLite 保存问题处理记录。
-- **工具调用**：Agent 自行决定何时检索知识、查询订单、准备退货或记录交接，由独立 MCP 进程执行。
+- **工具调用**：工具由独立 MCP 进程执行，服务端按角色 scope 校验，每个 Agent 只能调用本角色允许的工具。
 - **知识检索**：查询改写、向量与 BM25 召回、RRF 融合和 LLM 重排。
 - **中断恢复**：LangGraph SQLite checkpoint 保存节点进度，结合请求编号支持重试，并记录工具执行证据。
 - **零售评测**：接入固定版本的官方 τ²-bench，通过页面运行任务、查看进度和结果。
 
 ```text
 HTTP /chat 或 CLI
-  → LangGraph 工作流：记忆 → 问题记录 → 意图 → Agent
-  → 模型选择工具 → MCP Server → 知识库 / 业务 SQLite
-  → 回复、工具证据、记忆更新与 checkpoint
+  → LangGraph 工作流：记忆 → 问题记录 → Agents → 保存
+  → concierge ─ delegate ─▶ investigator / researcher（并发、只读）
+       └─ 写工具 ─▶ reviewer 审核 ─▶ MCP Server（角色 scope）→ 业务 SQLite
+  → 回复、Agent 调用链、工具证据、记忆更新与 checkpoint
 ```
 
 ## 快速开始
@@ -61,7 +64,7 @@ curl -X POST http://localhost:8000/chat \
   -d '{"message":"我想查询订单","user_id":"u1001","conv_id":"demo-chat","client_request_id":"message-1"}'
 ```
 
-后续消息保持相同的 `user_id` 和 `conv_id`。每条新消息使用新的 `client_request_id`，重试同一条消息时沿用原编号。响应包含回复、路由信息、工作流进度和工具执行证据。
+后续消息保持相同的 `user_id` 和 `conv_id`。每条新消息使用新的 `client_request_id`，重试同一条消息时沿用原编号。响应包含回复、Agent 调用链（委派任务与审核结论）、token 用量、工作流进度和工具执行证据。
 
 上传演示知识：
 

@@ -131,7 +131,7 @@ class ToolMCPClient:
             matches = False
         receipt = payload.get("receipt", {})
         if (not matches or not isinstance(receipt, dict) or "data" not in payload or
-                payload.get("execution_status") not in ("succeeded", "failed", "rejected", "unknown") or
+                payload.get("execution_status") not in ("succeeded", "refused", "failed", "rejected", "unknown") or
                 not isinstance(payload.get("error"), str) or type(payload.get("success")) is not bool or
                 type(payload.get("reranked")) is not bool or not isinstance(payload.get("retrievals"), list) or
                 type(payload.get("executed")) is not bool or result.isError != (not payload["success"]) or

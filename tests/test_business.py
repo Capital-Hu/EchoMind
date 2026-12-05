@@ -1,29 +1,21 @@
-"""真实 SQLite 事务与独立生产 MCP Server；模型选择使用确定的响应，业务执行不打桩。"""
-import json
+"""真实 SQLite 事务与独立生产 MCP Server；业务执行不打桩，不调用模型。"""
 import os
 import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import httpx
 from jsonschema import ValidationError
 
-from agents.agent_orchestrator import AgentOrchestrator, GeneralAgent, Request
-from agents.chat_workflow import ChatWorkflow
-from core.intent_recognizer import IntentCategory, UrgencyLevel
-from memory.conversation_memory import MemoryContext
-from memory.problem_record import ProblemRecordManager
 from tooling.business_store import BusinessStore
 from tooling.mcp_client import ToolMCPClient
+from tooling.mcp_protocol import CATALOG
 from tooling.tool_manager import MCPToolManager
-from test_tool_calling import model_response, tool_call
-from test_problem_record import delta, response as problem_response
 
-CONTEXT = {"user_id": "u1001", "conv_id": "business-chat", "request_id": "prepare-request", "call_id": "call-1", "agent_type": "general"}
+CONTEXT = {"user_id": "u1001", "conv_id": "business-chat", "request_id": "prepare-request", "call_id": "call-1", "agent_type": "concierge"}
 PREPARE = {"order_id": "ORD-DEMO-1001", "item_id": "ITEM-DEMO-1001", "reason": "不需要了"}
 
 
@@ -190,7 +182,7 @@ class BusinessStoreTests(unittest.TestCase):
         from datetime import datetime, timedelta, timezone
         purchased = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
         self.mutate("UPDATE orders SET purchased_at=? WHERE order_id='ORD-DEMO-1001'", (purchased,))
-        with self.assertRaisesRegex(ValueError, "购买后7天"):
+        with self.assertRaisesRegex(ValueError, "购买后 7 天"):
             self.prepare()
 
     def test_partial_return_respects_remaining_quantity(self):
@@ -231,18 +223,19 @@ class MCPBusinessTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.path = Path(self.temp.name) / "business.sqlite3"
-        self.client = ToolMCPClient(llm_config={"api_key": "test", "model": "test"}, log_dir=self.temp.name,
-                                   server_env={"BUSINESS_DB_PATH": str(self.path)}, startup_timeout=5)
-        await self.client.start()
-        self.manager = MCPToolManager()
-        self.manager.attach_mcp(self.client)
+        self.manager = MCPToolManager(ToolMCPClient(llm_config={"api_key": "test", "model": "test"}, log_dir=self.temp.name,
+                                                    server_env={"BUSINESS_DB_PATH": str(self.path)}, startup_timeout=5))
+        await self.manager.start()
+        self.client = self.manager.mcp_client
 
     async def asyncTearDown(self):
         await self.manager.close()
         self.temp.cleanup()
 
     async def call(self, name, args=None, **context):
-        return await self.client.call(name, args or {}, {**CONTEXT, **context})
+        # 默认使用有权调用该工具的角色：写工具用前台，查询用调查员。
+        role = "concierge" if "concierge" in CATALOG[name].scopes else "investigator"
+        return await self.client.call(name, args or {}, {**CONTEXT, "agent_type": role, **context})
 
     async def test_production_server_really_owns_sqlite_and_operation_receipt(self):
         result = await self.call("order_get", {"order_id": "ORD-DEMO-1001"})
@@ -257,7 +250,8 @@ class MCPBusinessTests(unittest.IsolatedAsyncioTestCase):
         for name, args, context in (
             ("order_get", {"order_id": "ORD-DEMO-2001"}, {}),
             ("order_get", {"order_id": "ORD-DEMO-1001", "user_id": "u1002"}, {}),
-            ("return_prepare", PREPARE, {"agent_type": "technical"}),
+            ("return_prepare", PREPARE, {"agent_type": "investigator"}),
+            ("order_get", {"order_id": "ORD-DEMO-1001"}, {"agent_type": "concierge"}),
             ("business_stats", {}, {}),
             ("return_submit", {"preparation_id": "PREP-X", "confirmed": True}, {}),
         ):
@@ -278,116 +272,14 @@ class MCPBusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("previous_reply", result["receipt"])
         self.assertNotIn("confirmation_message", result["data"]["return"])
 
-    async def test_model_selects_tools_and_mcp_executes_prepare_confirm_query_and_retry(self):
-        async def prepare_response(**kwargs):
-            content = kwargs["messages"][-1]["content"]
-            if isinstance(content, str):
-                return model_response(tool_call("customer", "customer_lookup", {}),
-                                      tool_call("order", "order_get", {"order_id": "ORD-DEMO-1001"}))
-            data = json.loads(content[-1]["content"])["data"]
-            if "order" in data:
-                return model_response(tool_call("prepare", "return_prepare", PREPARE))
-            return model_response({"type": "text", "text": data["preparation"]["display_text"]})
-        model = SimpleNamespace(messages=SimpleNamespace(create=AsyncMock(side_effect=prepare_response)))
-        agent = GeneralAgent(model, "test", tool_manager=self.manager)
-        first = await agent.handle(Request("我想退 ORD-DEMO-1001 的耳机，不需要了", "u1001", "business-chat", request_id="prepare-request"))
-        self.assertTrue(first.success, first.content)
-        self.assertEqual(first.tools_used, ["customer_lookup", "order_get", "return_prepare"])
-        prep = first.tool_traces[-1]["result"]["data"]["preparation"]
-        sequence = iter([
-            model_response(tool_call("pending", "return_status", {})),
-            model_response(tool_call("submit", "return_submit", {"preparation_id": prep["preparation_id"]})),
-            model_response(tool_call("verify", "return_status", {"order_id": "ORD-DEMO-1001"})),
-            model_response({"type": "text", "text": "退货申请已提交并查到记录，尚未发起支付退款。"}),
-        ])
-        model.messages.create.side_effect = lambda **kwargs: next(sequence)
-        second = await agent.handle(Request("确认提交", "u1001", "business-chat", request_id="confirm-request",
-            history=[{"role": "assistant", "content": first.content}]))
-        self.assertTrue(second.success, second.content)
-        self.assertEqual(second.tools_used, ["return_status", "return_submit"])
-        submitted = second.tool_traces[1]["result"]["data"]
-        verified = second.tool_traces[2]["result"]["data"]["returns"][0]
-        self.assertEqual(submitted["return"]["return_id"], verified["return"]["return_id"])
-        self.assertTrue(all(trace["transport"] == "stdio" and trace["success"] for trace in first.tool_traces + second.tool_traces))
-        retry = await self.call("return_submit", {"preparation_id": prep["preparation_id"]}, request_id="retry")
-        self.assertTrue(retry["data"]["replayed"])
-        self.assertEqual(retry["data"]["database"]["rows_changed"], 0)
-        with sqlite3.connect(self.path) as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM returns").fetchone()[0], 1)
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM return_events").fetchone()[0], 1)
-        await self.manager.close()
-        restarted = ToolMCPClient(llm_config={"api_key": "test", "model": "test"}, log_dir=self.temp.name,
-                                  server_env={"BUSINESS_DB_PATH": str(self.path)}, startup_timeout=5)
-        try:
-            await restarted.start()
-            status = await restarted.call("return_status", {}, CONTEXT)
-            self.assertEqual(status["data"]["returns"][0]["return"]["return_id"], submitted["return"]["return_id"])
-        finally:
-            await restarted.close()
-
     async def test_http_business_stats_is_forwarded_to_mcp(self):
         import api.main as api
         with patch.object(api, "_tool_manager", self.manager):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
                 response = await client.get("/business/stats")
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json()["path"], str(self.path))
+        self.assertEqual(response.json()["path"], str(self.path.resolve()))
         self.assertNotEqual(response.json()["database"]["server_pid"], os.getpid())
-
-    async def test_http_chat_sqlite_evidence_is_saved_separately_and_survives_checkpoint_retry(self):
-        import api.main as api
-        prep = (await self.call("return_prepare", PREPARE))["data"]["preparation"]
-        model = SimpleNamespace(messages=SimpleNamespace(create=AsyncMock(side_effect=[
-            model_response(tool_call("submit", "return_submit", {"preparation_id": prep["preparation_id"]})),
-            model_response(tool_call("status", "return_status", {"order_id": "ORD-DEMO-1001"})),
-            model_response({"type": "text", "text": "申请提交成功，尚未发起支付退款。"}),
-        ])))
-        orchestrator = AgentOrchestrator(api_key="test", tool_manager=self.manager)
-        for pool in orchestrator._pool.values():
-            for agent in pool:
-                agent._client = model
-        orchestrator.recognize_intent = AsyncMock(return_value=SimpleNamespace(
-            intent=IntentCategory.REFUND, intent_group="billing", urgency=UrgencyLevel.LOW,
-            confidence=0.99, entities={}, source_scores={},
-        ))
-        records = ProblemRecordManager(str(Path(self.temp.name) / "problems.sqlite3"),
-            SimpleNamespace(messages=SimpleNamespace(create=AsyncMock(return_value=problem_response(delta(
-                title="退货", domain="billing", facts=[{"text": "用户确认提交", "evidence": "确认提交"}],
-            ))))), "test")
-        memory = SimpleNamespace(problem_records=records,
-            get_context=AsyncMock(return_value=MemoryContext([
-                SimpleNamespace(role=SimpleNamespace(value="assistant"), content=prep["display_text"]),
-            ], [], {}, "")), save_exchange_once=AsyncMock(), update_profile=AsyncMock())
-        workflow = ChatWorkflow(memory, orchestrator, path=Path(self.temp.name) / "checkpoints.sqlite3")
-        payload = {"message": "确认提交", "user_id": "u1001", "conv_id": "business-chat", "client_request_id": "confirm-http"}
-        try:
-            with patch.object(api, "_workflow", workflow), patch.object(api, "_memory", memory):
-                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
-                    response = await client.post("/chat", json=payload)
-                    self.assertEqual(response.status_code, 200, response.text)
-                    data = response.json()
-                    traces, facts = data["tool_traces"], data["problem_record"]["verified_facts"]
-                    self.assertEqual(len(facts), 2)
-                    self.assertEqual(data["problem_record"]["facts"][0]["source"], "user_message")
-                    self.assertEqual(facts[0]["data"], traces[0]["result"]["data"])
-                    self.assertEqual(facts[0]["arguments"], {"preparation_id": prep["preparation_id"]})
-                    self.assertEqual(facts[0]["data"]["database"]["rows_changed"], 5)
-                    self.assertNotEqual(facts[0]["receipt"]["server_pid"], os.getpid())
-                    with sqlite3.connect(self.path) as db:
-                        row = db.execute("SELECT call_id,rows_changed FROM business_operations WHERE operation_id=?",
-                            (facts[0]["data"]["database"]["operation_id"],)).fetchone()
-                        self.assertEqual(row, (facts[0]["call_id"], 5))
-                    saved = (await client.get("/memory/problems", params={"user_id": "u1001", "conv_id": "business-chat"})).json()
-                    self.assertEqual(saved["records"][0]["verified_facts"], facts)
-                    await workflow.close()
-                    workflow = ChatWorkflow(memory, orchestrator, path=Path(self.temp.name) / "checkpoints.sqlite3")
-                    with patch.object(api, "_workflow", workflow):
-                        retry = (await client.post("/chat", json=payload)).json()
-                    self.assertTrue(retry["workflow"]["cached"])
-                    self.assertEqual(retry["problem_record"]["verified_facts"], facts)
-                    self.assertEqual(model.messages.create.await_count, 3)
-        finally:
-            await workflow.close()
 
 
 if __name__ == "__main__":

@@ -32,9 +32,11 @@ EchoMind 是一个企业级智能客服系统，核心链路为：
   -> FastAPI /chat
   -> LangGraph 工作流（每一步完成后写入 SQLite checkpoint）
   -> MemoryManager 读取 Redis 工作记忆 + ChromaDB 情景记忆 + 用户画像
-  -> IntentRecognizer 识别意图
-  -> AgentOrchestrator 路由到 General/Technical/Billing Agent
-  -> LLM 自行决定工具调用，接收实际结果后继续决策或生成回复
+  -> 问题处理记录员更新当前问题
+  -> concierge 前台 Agent（真实多轮 messages）
+       -> delegate：investigator 查订单/客户/商品、researcher 查知识库（同轮并发、上下文隔离、只读）
+       -> 写工具（准备/提交退货）执行前由 reviewer 审核，不通过则退回理由
+  -> MCP Server 按角色 scope 执行工具
   -> 写入 Redis，并异步更新 ChromaDB 用户画像
 ```
 
@@ -47,12 +49,13 @@ EchoMind/
 ├── api/main.py                    # FastAPI 入口，/chat /search /knowledge /monitor
 ├── api/evaluation.py              # /eval 页面与评测服务代理
 ├── api/evaluation.html            # τ 评测页面
-├── core/intent_recognizer.py      # 三路融合意图识别
-├── agents/agent_orchestrator.py   # 多 Agent 路由编排
+├── agents/roles.py                # 四个角色（concierge/investigator/researcher/reviewer）的职责与提示词
+├── agents/loop.py                 # 单个 Agent 的 tool_use 循环、工具箱、审核门、共享预算
+├── agents/runtime.py              # 多 Agent 运行时：delegate 委派、并发子 Agent、reviewer 审核
 ├── agents/chat_workflow.py        # LangGraph 节点、持久化与中断恢复
-├── agents/tool_calling.py         # 原生 tool_use / tool_result 多轮循环
+├── core/skill_loader.py           # Skills 目录加载与按角色可见
 ├── memory/conversation_memory.py  # Redis + ChromaDB 记忆管理
-├── memory/problem_record.py       # 按问题保存用户反馈、已尝试方法及接手 Agent
+├── memory/problem_record.py       # 按问题保存用户反馈、已尝试方法及参与的 Agent
 ├── tooling/tool_manager.py        # MCP 工具注册、范围检查、缓存与请求转发
 ├── tooling/knowledge_service.py   # MCP Server 调用的知识库业务实现与完整增强检索
 ├── tooling/business_store.py      # MCP Server 持有的业务 SQLite、事务、归属与确认检查
@@ -117,9 +120,16 @@ EchoMind 主应用模型调用的输出上限统一在 `.env` 配置，默认 40
 CLAUDE_MAX_TOKENS=4096
 ```
 
-意图识别、查询改写、检索重排、用户画像、摘要生成与合并、Agent 回复均使用
+各 Agent 的每次模型调用、查询改写、检索重排、用户画像、摘要生成与合并均使用
 这个值，问题处理记录的提取也共用此配置。它只控制输出额度，思考模式仍沿用当前
 模型设置；摘要最终仍限制在 800 字内。
+每轮用户消息内所有 Agent 的模型调用次数共享一个上限，默认 24：
+
+```env
+ECHOMIND_TURN_LLM_BUDGET=24
+```
+
+预算将尽时 Agent 会被强制做一轮不带工具的总结回复，保证仍有答复。
 τ 用户模拟器和 Judge 使用独立的输出上限，默认 8192，可在评测页面或 CLI 的 `--max-tokens` 中设置。
 
 修改 `.env` 后，本地运行需重新启动后端进程。Docker Compose 需重新创建应用容器
@@ -319,13 +329,13 @@ http://localhost/docs
 
 | 方法 | 路径 | 参数位置 | 作用 | 适合场景 |
 |------|------|----------|------|----------|
-| `GET` | `/health` | 无 | 健康检查，返回服务状态和 Agent 统计 | 启动后确认服务可用 |
-| `POST` | `/chat` | JSON Body | 主对话接口，完成记忆读取、意图识别、Agent 路由、回复生成、记忆写入 | 业务主链路 |
+| `GET` | `/health` | 无 | 健康检查，返回服务状态、各角色统计和 MCP 状态 | 启动后确认服务可用 |
+| `POST` | `/chat` | JSON Body | 主对话接口，完成记忆读取、问题记录、多 Agent 协作、记忆写入 | 业务主链路 |
 | `GET` | `/workflow/status` | Query 参数 | 查看当前请求已保存的进度与下一步 | 排查中断位置 |
 | `POST` | `/workflow/resume` | JSON Body | 从持久化进度继续最后一条未完成请求 | 重启或异常后恢复 |
 | `GET` | `/monitor` | 无 | 查看 Agent/工具统计、告警和优化建议 | 观察在线表现 |
 | `POST` | `/search` | Query 参数 | 查询改写、向量与 BM25 召回、RRF 融合、LLM 重排 | 测试 RAG 检索 |
-| `GET` | `/skills` | 无 | 查看当前加载的 Skills、匹配关键词和解析错误 | 确认动态能力是否生效 |
+| `GET` | `/skills` | 无 | 查看当前加载的 Skills、可见角色和解析错误 | 确认动态能力是否生效 |
 | `POST` | `/skills/reload` | 无 | 运行时重新扫描 Skill 目录 | 修改业务规则后热加载 |
 | `POST` | `/knowledge/add` | JSON Body | 批量导入文档到 ChromaDB 知识库 | 程序化导入文档 |
 | `POST` | `/knowledge/upload` | Form File | 上传 `.txt`、`.md`、`.json` 文件导入知识库 | 手动上传知识库文件 |
@@ -338,50 +348,34 @@ http://localhost/docs
 | `GET` / `POST` | `/eval/api/{path}` | 随具体路径而定 | 转发到 `tau-eval`，如 `GET /eval/api/config`、`GET /eval/api/runs` | 评测配置、任务、结果与下载 |
 | `GET` | `/docs` | 浏览器访问 | Swagger UI | 浏览和调试所有接口 |
 
-### 5.2 Skills 动态能力加载
+### 5.2 Skills 按需加载
 
-EchoMind 支持从目录加载 Skills，用来把业务流程、客服话术、排障 SOP 等规则动态注入 Agent。
-
-默认配置：
+Skills 是按角色可见的业务规范，格式遵循 [Agent Skills 规范](https://agentskills.io/specification)。
+每个角色的 system prompt 只包含可见 Skills 的目录（name、description），需要细则时调用 `load_skill` 工具读取全文。
 
 ```env
 ECHOMIND_SKILLS_DIR=./skills
-ECHOMIND_SKILLS_MAX_PROMPT_CHARS=5000
-```
-
-推荐结构：
-
-```text
-skills/refund/SKILL.md
-skills/customer_support/SKILL.md
 ```
 
 `SKILL.md` 示例：
 
 ```markdown
 ---
-name: 退款处理流程
-description: 退款场景的客服处理规则
-keywords: 退款,退费,refund
-agents: billing,general
-enabled: true
+name: billing-support
+description: 办理或审核退货、退款、扣款异议、发票和订阅问题时读取
+metadata:
+  agents: concierge, reviewer
 ---
 
-# 退款处理流程
+# 退货退款与账单规范
 
-- 先确认订单号和支付方式。
-- 涉及实际退款操作时转人工审核。
+正文……
 ```
 
-查看加载结果：
+`name` 只能用小写字母、数字和连字符，并与目录名一致；`metadata.agents` 可填 `concierge`、`investigator`、`researcher`、`reviewer`。格式与编写要求见 [Skills 指南](../skills/README.md)。
 
 ```bash
 curl http://localhost:8000/skills
-```
-
-修改 Skill 文件后热加载：
-
-```bash
 curl -X POST http://localhost:8000/skills/reload
 ```
 
@@ -399,14 +393,15 @@ curl http://localhost:8000/health
 {
   "status": "ok",
   "agents": {
-    "general_0": {
-      "total": 0,
-      "success_rate": 1.0,
-      "avg_ms": 0.0,
-      "monitor_penalty": 0.0,
-      "routing_score": 1.0
-    }
-  }
+    "roles": {
+      "concierge": {"runs": 3, "failures": 0, "success_rate": 1.0, "avg_ms": 8120.4,
+                    "input_tokens": 21034, "output_tokens": 1530},
+      "investigator": {"runs": 2, "failures": 0, "success_rate": 1.0, "avg_ms": 3010.2,
+                       "input_tokens": 6120, "output_tokens": 410}
+    },
+    "review_decisions": {"approve": 2, "reject": 0}
+  },
+  "mcp": {"connected": true}
 }
 ```
 
@@ -438,62 +433,58 @@ curl http://localhost:8000/health
 | 字段 | 说明 |
 |------|------|
 | `conv_id` | 会话 ID |
-| `response` | Agent 回复 |
-| `intent` | 意图识别结果 |
-| `agent_type` | 实际处理请求的 Agent |
-| `escalated` | 是否触发升级 |
-| `latency_ms` | 端到端耗时 |
+| `response` | concierge 给用户的回复 |
+| `success` | 本轮 Agent 是否正常完成 |
+| `escalated` | 是否成功创建了人工交接 |
+| `latency_ms` | Agent 部分耗时 |
+| `agent_runs` | 本轮每次 Agent 执行：角色、收到的任务、输出、成败、用量、起止时间、`parent`（由谁、通过哪个工具调用产生）和 `tools_used` |
+| `tool_traces` | 所有角色的 MCP 工具调用：执行角色、模型调用编号、实际参数、执行结果、错误、耗时、缓存标记与回执 |
+| `usage` | 本轮模型调用次数、输入/输出 token 和预算上限 |
+| `problem_record` | 更新后的问题处理记录 |
 | `workflow` | 请求编号、checkpoint 编号、执行路径及恢复/缓存标记 |
-| `tools_used` | 本轮实际执行过或命中缓存的工具名称 |
-| `tool_traces` | 模型调用编号、实际参数、执行结果、错误、耗时和缓存标记 |
 
-### 原生 function calling
+### 多 Agent 运行时
 
-API 与 CLI 的 Agent 使用 Anthropic Messages 原生 `tools` 参数，模型通过 `tool_use`
-给出工具名和参数；后端调用已注册的真实 handler，再按相同 `tool_use_id` 回传 `tool_result`。
-模型可以根据结果继续调用工具，或直接回答。实现参考
-[Anthropic 工具定义](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools)与
-[DeepSeek Anthropic 兼容协议](https://api-docs.deepseek.com/guides/anthropic_api/)。
+每轮消息由四个角色协作完成，全部基于 Anthropic Messages 原生 `tools` / `tool_use` / `tool_result`：
 
-当前提供知识检索和 SQLite 业务工具，模型可查询当前用户订单、准备并提交退货、查询进度和记录交接。聊天不再按关键词提前检索：
-模型自行决定是否检索、搜索什么、取多少条，以及是否调整查询再次检索。
-检索演示接口 `/search` 和模型的 `knowledge_search` 都把完整请求交给同一个 MCP Server，
-由工具子进程内唯一的 `KnowledgeService` 实例完成改写、召回、去重与重排，再一次性返回结果。
-主程序只转发调用，不创建检索实例。现有对话记忆、问题记录和 Skills 继续提供背景。
+| 角色 | 职责 | 可用工具 |
+|---|---|---|
+| `concierge` | 唯一与用户对话、唯一能执行写操作的前台 | `delegate`、`load_skill`、退货准备/提交/进度、交接创建/查询 |
+| `investigator` | 查询当前用户的客户、订单、商品事实 | `customer_lookup`、`order_list`、`order_get`、`product_get`、进度查询 |
+| `researcher` | 检索知识库并带出处总结 | `knowledge_search`、`load_skill` |
+| `reviewer` | 写操作执行前的审核（maker-checker） | 只读查询、`knowledge_search`、`load_skill` |
 
 ```text
-模型收到工具定义与用户问题
-  -> 返回 tool_use（例如 knowledge_search，query="退款审核及到账时间"）
-  -> 后端校验参数，把完整搜索请求交给 MCP Server
-  -> Server 内调用 search_with_rewrite：改写、向量与 BM25 召回、RRF 融合与重排
-  -> 回传 tool_result（真实文档或错误）
-  -> 模型继续决策，最终生成回复
+concierge 收到真实多轮 messages（历史对话 + 本轮消息）
+  -> tool_use: delegate(agent="investigator", task="查询 ORD-DEMO-1002 的状态和商品")
+     tool_use: delegate(agent="researcher",   task="检索平台退货政策")
+       └─ 同一轮的多个 delegate 并发执行；子 Agent 只收到 task 文本，看不到用户原话和前台提示词
+  -> tool_use: return_prepare(...)
+       └─ 执行前自动启动 reviewer：对照动作参数、工具说明和最近对话核对，输出 approve/reject
+          reject 时工具不执行，前台收到「审核未通过：理由」
+  -> 最终回复用户
 ```
 
-每个 Agent 最多执行 4 轮工具响应、处理 8 个工具请求，达到上限后另做一轮仅允许回答的模型调用。
-工具未注册、未向该 Agent 开放、参数不合法或执行超时，都会返回明确错误。
-供应商返回的完整 assistant 内容（包括思考块）会带回下一轮，执行证据只记录工具信息。
-工具超时或降级内容不标为已核实知识，`knowledge_used` 根据实际成功检索结果计算。
+设计约束：
 
-在 Swagger 的 `/chat` 中可以测试：
+- **上下文隔离**：子 Agent 的首条消息就是前台写的自包含任务，因此前台必须把订单号、商品等关键信息写进 task。
+- **只读子 Agent**：写工具的 scope 只包含 `concierge`，子 Agent 和 reviewer 即使拿到工具名也会被 MCP Server 拒绝。
+- **深度为 1**：子 Agent 没有 `delegate` 工具，不会继续委派。
+- **执行顺序**：同一轮中只读工具并发执行，写工具按顺序逐个执行。
+- **审核失败即拒绝**：reviewer 出错、超出预算或输出无法解析时，写操作不执行。
+- **业务资格以业务系统为准**：退货期限、可退数量由 MCP Server 执行时校验；被拒绝时 concierge 向用户说明原因，Agent 不自行推算推翻。
+- **转人工需用户同意**：用户主动要求人工时直接记录；其他情况先说明原因并询问，用户同意后才调用 `handoff_create`，reviewer 会核对对话中的要求或同意。
+- **当前时间**：每个角色的 system prompt 带当前 UTC 时间，避免模型从数据时间戳猜测日期。
+- **共享预算**：一轮内所有角色共享 `ECHOMIND_TURN_LLM_BUDGET` 次模型调用；子 Agent 会给前台预留最后一次总结调用。
+- **轮数上限**：每个角色有工具轮数和工具调用次数上限，达到后做一轮仅允许回答的调用。
 
-```json
-{
-  "user_id": "function-demo",
-  "conv_id": "function-demo-chat",
-  "client_request_id": "function-demo-1",
-  "message": "平台退款申请审核和到账分别需要多久？"
-}
-```
+`/search` 和 researcher 的 `knowledge_search` 都由 MCP Server 内唯一的 `KnowledgeService` 完成
+改写、向量与 BM25 召回、RRF 融合与重排。主程序只转发调用。
 
-查看响应中的 `tools_used` 和 `tool_traces`。每个 trace 包含模型返回的 `tool_use_id`、
-`input` 参数、`executed`（是否进入 handler）、`success`、`result`、`error`、`latency_ms`
-与 `cached`。`retrievals` 列出每次召回的查询、通道（`vector` 或 `bm25`）、结果数量和执行 PID，顶层 `receipt` 对应整次 MCP 工具调用。
-重排未执行或失败时 `reranked=false`，按 RRF 顺序返回。
-缓存保存 Server 返回的最终检索结果与调用回执。知识导入成功后，索引和搜索缓存都会失效。
-这些证据也随 Agent 结果存入 checkpoint，成功请求重试时直接返回原证据。
-
-工具通过真正的 MCP stdio Client/Server 执行。业务库操作真实持久化；支付退款系统和专用前端证据面板尚未接入。
+每个 trace 包含执行角色 `agent_type`、模型返回的 `tool_use_id`、`input`、`executed`、`success`、
+`result`、`error`、`latency_ms` 与 `cached`。`retrievals` 列出每次召回的查询、通道和执行 PID，
+`receipt` 对应整次 MCP 调用。缓存按用户和会话隔离；知识导入成功后检索缓存失效。
+这些证据随 Agent 结果存入 checkpoint，成功请求重试时直接返回原证据。
 
 ### MCP stdio 工具服务
 
@@ -511,21 +502,20 @@ API 与 CLI 的 Agent 使用 Anthropic Messages 原生 `tools` 参数，模型�
   -> 模型 tool_result，继续决策
 ```
 
-| MCP 工具 | 允许的调用范围 | 用途 |
-|---|---|---|
-| `knowledge_search` | general / technical / billing | 聊天工具，Server 完整执行增强检索 |
-| `knowledge_add` | admin | 现有知识导入、文件上传接口 |
-| `knowledge_stats` | admin | 启动检查、现有知识统计接口 |
-| `customer_lookup` | general / technical / billing | 定位当前后台用户关联的客户 |
-| `order_list` / `order_get` | general / technical / billing | 当前用户订单列表与明细 |
-| `product_get` | general / technical / billing | 商品介绍、标价 |
-| `return_prepare` / `return_submit` | general / billing | 准备退货、用户下一轮确认后正式提交 |
-| `return_status` | general / technical / billing | 读取实际退货进度和当前聊天待确认明细 |
-| `handoff_create` / `handoff_status` | general / technical / billing | 持久化交接申请和查询记录 |
-| `business_stats` | admin | 业务库路径、来源与表数量 |
+| MCP 工具 | 允许的调用范围 | 写操作 / 需审核 | 用途 |
+|---|---|---|---|
+| `knowledge_search` | researcher / reviewer / admin | 否 | Server 完整执行增强检索 |
+| `knowledge_add` / `knowledge_stats` | admin | — | 知识导入、文件上传、统计接口 |
+| `customer_lookup` | investigator / reviewer | 否 | 定位当前后台用户关联的客户 |
+| `order_list` / `order_get` | investigator / reviewer | 否 | 当前用户订单列表与明细 |
+| `product_get` | investigator / reviewer | 否 | 商品介绍、标价 |
+| `return_prepare` / `return_submit` | concierge | 写 / 审核 | 准备退货、用户下一轮确认后正式提交 |
+| `handoff_create` | concierge | 写 / 审核 | 持久化人工交接申请，需用户要求或同意 |
+| `return_status` / `handoff_status` | concierge / investigator / reviewer | 否 | 读取退货进度、待确认明细与交接记录 |
+| `business_stats` | admin | — | 业务库路径、来源与表数量 |
 
-共 13 个 MCP 工具，general / billing 模型可见其中 10 个，technical 不开放准备和提交退货。
-调用范围、用户编号、会话编号、请求编号和模型工具调用编号，
+调用范围就是角色名，由 MCP Server 在每次调用时校验 `agent_type`；绕过主进程直接调用也会被拒绝。
+调用角色、用户编号、会话编号、请求编号和模型工具调用编号，
 由后端通过 MCP `_meta` 传递，模型参数不能覆盖。子进程会验证每次启动生成的私有会话凭据；
 Server 通过显式白名单接收现有模型配置（API Key、模型名、Base URL、CLAUDE_MAX_TOKENS），
 用于自己发起改写和重排的模型请求；不继承 Redis 配置。这是后端与工具进程的范围检查，现有 HTTP 接口尚未提供账户登录鉴权。
@@ -631,15 +621,14 @@ MCP stdio 的运行方式参考 [官方 Python SDK](https://github.com/modelcont
 现阶段是单实例应用，使用独立 SQLite 文件，后续多实例部署再考虑 PostgreSQL。
 
 ```text
-读取记忆 -> 更新问题记录 -> 识别意图
-        -> Agent（原生工具循环与回复） -> 保存问题回复 -> 写入本轮聊天
+读取记忆 -> 更新问题记录 -> 多 Agent 协作（run_agents）
+        -> 保存问题回复 -> 写入本轮聊天
 ```
 
 每一步完成后同步保存 checkpoint，再执行下一步。保存的是这一轮的输入、已完成步骤、
 中间结果及下一步位置；它与面向客服的问题处理记录、Chroma 向量记忆用途不同。
-例如 Agent 节点抛出异常，恢复会从 Agent 继续，前面的问题提取和意图识别不会再次调用模型。
-知识检索统一在 Agent 工具循环中执行，由模型决定是否调用。
-当前循环整体属于 `run_agent` 节点，尚未逐次工具调用保存 checkpoint。
+例如 Agent 节点抛出异常，恢复会从 Agent 继续，前面的问题提取不会再次调用模型。
+整轮多 Agent 协作属于 `run_agents` 节点，尚未逐次工具调用保存 checkpoint。
 进行到一半的节点可能重新执行；当前聊天写入使用 Redis 原子去重，问题记录更新也带请求编号去重。
 
 存储位置：
@@ -759,7 +748,7 @@ curl http://localhost:8000/monitor
 
 | 字段 | 说明 |
 |------|------|
-| `agent_stats` | Agent 调用次数、成功率、延迟、routing_score |
+| `agent_stats` | 各角色执行次数、成功率、平均耗时、token 用量，以及审核通过/拒绝次数 |
 | `tool_stats` | 工具调用次数、成功率、延迟、熔断状态 |
 | `active_alerts` | 最近告警 |
 | `suggestions` | 优化建议 |
@@ -802,10 +791,12 @@ curl -X POST http://localhost:8000/chat \
 {
   "conv_id": "session_001",
   "response": "请提供订单号，我可以帮您查询订单状态和物流进度。",
-  "intent": "query",
-  "agent_type": "general",
+  "success": true,
   "escalated": false,
-  "latency_ms": 1234.5
+  "latency_ms": 1234.5,
+  "agent_runs": [{"agent": "concierge", "parent": null, "tools_used": []}],
+  "tool_traces": [],
+  "usage": {"llm_calls": 1, "input_tokens": 2310, "output_tokens": 48, "budget": 24}
 }
 ```
 
@@ -816,8 +807,7 @@ curl -X POST http://localhost:8000/chat \
 | `message` | 用户输入 |
 | `user_id` | 用户唯一标识，用于隔离记忆和用户画像 |
 | `conv_id` | 会话 ID，相同 `conv_id` 表示同一轮多轮对话 |
-| `intent` | 识别出的意图 |
-| `agent_type` | 实际处理请求的 Agent |
+| `agent_runs` | 本轮参与的 Agent 及调用关系 |
 | `escalated` | 是否触发升级/转人工 |
 | `latency_ms` | 端到端延迟 |
 
@@ -835,49 +825,52 @@ curl -X POST http://localhost:8000/chat \
   }'
 ```
 
-系统会从 Redis 读取当前会话最近消息，并从 ChromaDB 读取相关历史和用户画像，拼成上下文传给 Agent。
+系统把 Redis 中当前会话的最近消息作为真实的多轮 messages 传给 concierge，会话摘要、ChromaDB 相关历史、用户画像和问题处理记录放在 system prompt 中。
 
-### 6.3 技术问题示例
-
-```bash
-curl -X POST http://localhost:8000/chat \
-  -H "Content-Type: application/json" \
-  -d '{
-    "message": "应用登录一直报 401 错误",
-    "user_id": "user_tech",
-    "conv_id": "tech_001"
-  }'
-```
-
-预期会路由到 `technical` Agent。
-
-### 6.4 账单问题示例
+### 6.3 查询类示例
 
 ```bash
 curl -X POST http://localhost:8000/chat \
   -H "Content-Type: application/json" \
   -d '{
-    "message": "为什么这个月重复扣款了？我要退款",
-    "user_id": "user_bill",
-    "conv_id": "bill_001"
+    "message": "订单 ORD-DEMO-1002 现在什么状态？另外退货政策是怎样的？",
+    "user_id": "u1001",
+    "conv_id": "query_001"
   }'
 ```
 
-预期会路由到 `billing` Agent。
+预期 concierge 在同一轮发出两个 `delegate`：investigator 查订单、researcher 查政策，两者并发执行。
+`agent_runs` 中两个子 Agent 的 `parent.agent` 都是 `concierge`。
 
-### 6.5 复合问题示例
+### 6.4 退货示例
 
 ```bash
 curl -X POST http://localhost:8000/chat \
   -H "Content-Type: application/json" \
   -d '{
-    "message": "登录报错 401，而且这个月还重复扣款了",
-    "user_id": "user_mix",
-    "conv_id": "mix_001"
+    "message": "我想退掉订单 ORD-DEMO-1002 里的帆布包，1 个，不想要了",
+    "user_id": "u1001",
+    "conv_id": "return_001"
   }'
 ```
 
-这类问题会触发多 Agent 并行协作，由技术 Agent 和账单 Agent 分别处理后合并回复。
+预期先由 investigator 查明商品，concierge 调用 `return_prepare`，执行前 reviewer 审核；回复中展示退货明细并请用户确认。
+下一轮发送「确认提交」后，concierge 调用 `return_submit`，再次经过审核后写入业务库。
+
+### 6.5 转人工示例
+
+```bash
+curl -X POST http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{
+    "message": "订单 ORD-DEMO-1004 已经签收 40 天了，杯盖漏水，我要转人工",
+    "user_id": "u1001",
+    "conv_id": "handoff_001"
+  }'
+```
+
+用户明确要求人工，concierge 直接调用 `handoff_create`（经 reviewer 审核），响应中 `escalated=true`。
+如果用户只说“帮我退掉”，而订单已超期，concierge 会说明原因并询问是否转人工，不会擅自创建交接。
 
 <a id="section-7"></a>
 
@@ -1331,7 +1324,7 @@ TTL wm:user_001:session_001
 API 和 CLI 在每次回答前，会读取当前问题记录，并用本轮用户消息更新它。
 该步骤独立调用一次模型，判断是在继续当前问题、提出新问题，还是仅闲聊。
 记录包括问题标题、处理状态、用户报告的信息、已尝试的方法与结果、反馈、
-未解决事项、下一步待办和接手过的 Agent；所有 Agent 共用这份上下文。
+未解决事项、下一步待办和上一轮参与的 Agent（`last_agents`）；记录放在 concierge 的 system prompt 中。
 
 用户“试过了但无效”和客服“建议尝试”分开保存，用户信息和已做步骤必须附带
 来自本轮用户原话的引用。上一轮客服建议只从实际展示的回复中提取，不作为已执行
@@ -1351,8 +1344,9 @@ API 和 CLI 在每次回答前，会读取当前问题记录，并用本轮用�
 聊天响应中的 `tool_traces` 提供执行证据，可在 Swagger 或 HTTP 响应中查看实际参数、
 返回结果、错误、执行 Agent、MCP 调用编号、进程 PID 和耗时。业务工具结果还包含
 SQLite 路径、操作编号、读写类型和业务变更行数（不包含操作日志）。
-通过 `cached`、`executed`、`success`、`execution_status` 和 `error` 区分缓存命中、
-拒绝执行、执行失败及结果未确认；重复退货提交可检查 `replayed` 和 `rows_changed`。
+通过 `cached`、`executed`、`success`、`execution_status` 和 `error` 区分缓存命中（`cached`）、
+未进入执行（`rejected`）、业务规则拒绝（`refused`，如超出退货期）、执行失败（`failed`）及结果未确认（`unknown`）。
+业务规则拒绝说明工具工作正常，不计入工具失败率，也不触发熔断；重复退货提交可检查 `replayed` 和 `rows_changed`。
 
 问题记录中的 `facts` 继续只保存带用户原话的描述，`verified_facts` 单独保存成功 MCP
 调用的参数、原始数据和回执。它由后端根据真实调用结果直接写入，不由模型生成，
@@ -1372,7 +1366,8 @@ curl 'http://localhost:8000/memory/problems?user_id=user_001&conv_id=session_001
 `active=true` 标识最近选中的问题，其状态可能已经解决。问题记录与历史摘要、用户
 画像不同，不会自动跨会话续接，也不会从部署前的历史聊天自动回填。
 
-运行记忆和问题处理记录检查（无需真实模型或数据库服务）：
+运行测试。`test_agents.py` 和 `test_chat_workflow.py` 调用 `.env` 中配置的真实模型、启动真实 MCP 子进程，会产生少量费用；
+未配置 `ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` 时自动跳过：
 
 ```bash
 python -m unittest discover -s tests -p 'test_*.py' -v
@@ -1581,13 +1576,11 @@ curl http://localhost:8000/monitor
 ```json
 {
   "agent_stats": {
-    "general_0": {
-      "total": 10,
-      "success_rate": 1.0,
-      "avg_ms": 1200.3,
-      "monitor_penalty": 0.0,
-      "routing_score": 0.836
-    }
+    "roles": {
+      "concierge": {"runs": 10, "failures": 0, "success_rate": 1.0, "avg_ms": 8200.3,
+                    "input_tokens": 70210, "output_tokens": 5120}
+    },
+    "review_decisions": {"approve": 4, "reject": 1}
   },
   "tool_stats": {
     "knowledge_search": {
@@ -1607,11 +1600,11 @@ curl http://localhost:8000/monitor
 
 | 指标 | 含义 |
 |------|------|
-| `total` | 调用次数 |
+| `runs` / `total` | 角色执行次数 / 工具调用次数 |
 | `success_rate` | 成功率 |
 | `avg_ms` / `avg_latency_ms` | 平均延迟 |
-| `routing_score` | Agent 路由评分 |
-| `monitor_penalty` | Monitor 根据在线表现写回的降权系数 |
+| `input_tokens` / `output_tokens` | 角色累计 token 用量 |
+| `review_decisions` | reviewer 通过、拒绝次数 |
 | `consecutive_fails` | 工具连续失败次数 |
 | `circuit_state` | 工具熔断器状态，可能是 `closed`、`open`、`half_open` |
 

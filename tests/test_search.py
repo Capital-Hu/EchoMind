@@ -10,18 +10,16 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from agents.agent_orchestrator import GeneralAgent, Request
 from tooling.knowledge_service import KnowledgeService
 from tooling.mcp_client import ToolMCPClient
 from tooling.tool_manager import MCPToolManager
 from tests.fixture_mcp_server import TestKnowledge
-from test_tool_calling import model_response, tool_call
 
-CONTEXT = {"user_id": "test-user", "conv_id": "search-chat", "request_id": "search-test", "agent_type": "general"}
+CONTEXT = {"user_id": "test-user", "conv_id": "search-chat", "request_id": "search-test", "agent_type": "researcher"}
 
 
 def text_response(text):
-    return model_response({"type": "text", "text": text})
+    return SimpleNamespace(content=[{"type": "text", "text": text}], stop_reason="end_turn")
 
 
 class KnowledgeIndexTests(unittest.TestCase):
@@ -54,11 +52,11 @@ class KnowledgeIndexTests(unittest.TestCase):
 class EnhancedSearchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.client = ToolMCPClient(log_dir=self.temp.name, server_args=["-m", "tests.fixture_mcp_server"],
-                                   server_env={"FIXTURE_REWRITES": '["query-b", "query-c"]', "FIXTURE_RANK": '[2, 0, 1]'})
-        await self.client.start()
-        self.manager = MCPToolManager()
-        self.manager.attach_mcp(self.client)
+        self.manager = MCPToolManager(ToolMCPClient(
+            log_dir=self.temp.name, server_args=["-m", "tests.fixture_mcp_server"],
+            server_env={"FIXTURE_REWRITES": '["query-b", "query-c"]', "FIXTURE_RANK": '[2, 0, 1]'}))
+        await self.manager.start()
+        self.client = self.manager.mcp_client
         self.model = AsyncMock(side_effect=[text_response('["query-b", "query-c"]'), text_response('[2, 0, 1]')])
         self.service = KnowledgeService({"api_key": "test", "model": "test"},
             client=SimpleNamespace(messages=SimpleNamespace(create=self.model), close=AsyncMock()), knowledge=TestKnowledge())
@@ -72,14 +70,11 @@ class EnhancedSearchTests(unittest.IsolatedAsyncioTestCase):
         path = Path(self.temp.name) / "fixture-model.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    async def test_model_and_demo_search_both_run_entirely_in_same_mcp_server(self):
+    async def test_agent_and_demo_search_both_run_entirely_in_same_mcp_server(self):
         import api.main as api
-        agent_model = SimpleNamespace(messages=SimpleNamespace(create=AsyncMock(side_effect=[
-            model_response(tool_call(params={"query": "query-a", "top_k": 1})), model_response(),
-        ])))
-        with patch.object(self.service, "search_with_rewrite", side_effect=AssertionError("模型工具不能使用主进程检索实例")):
-            chat = await GeneralAgent(agent_model, "test", tool_manager=self.manager).handle(
-                Request("query-a", "test-user", "search-chat", request_id="chat-search"))
+        with patch.object(self.service, "search_with_rewrite", side_effect=AssertionError("Agent 工具不能使用主进程检索实例")):
+            chat = await self.manager.call("knowledge_search", {"query": "query-a", "top_k": 1},
+                                           {**CONTEXT, "request_id": "chat-search", "tool_use_id": "t1"})
         self.model.assert_not_awaited()
         before = self.client.call_count
         with patch.object(api, "_tool_manager", self.manager), \
@@ -88,15 +83,15 @@ class EnhancedSearchTests(unittest.IsolatedAsyncioTestCase):
                 manual = await client.post("/search", params={"query": "query-a", "top_k": 1})
         self.assertEqual(self.client.call_count, before + 1)
         self.assertTrue(chat.success)
-        trace = chat.tool_traces[0]
-        self.assertTrue(trace["result"]["reranked"])
+        trace = {"receipt": chat.receipt, "retrievals": chat.retrievals, "data": chat.data}
+        self.assertTrue(chat.reranked)
         self.assertEqual(manual.status_code, 200, manual.text)
         self.assertTrue(manual.json()["reranked"])
         self.assertEqual(manual.json()["execution_pid"], self.client.server_pid)
         self.assertNotEqual(manual.json()["execution_pid"], os.getpid())
         self.assertEqual(manual.json()["receipt"]["server_pid"], trace["receipt"]["server_pid"])
         self.assertNotEqual(manual.json()["receipt"]["call_id"], trace["receipt"]["call_id"])
-        self.assertEqual(trace["result"]["data"], manual.json()["results"])
+        self.assertEqual(trace["data"], manual.json()["results"])
         self.assertEqual(manual.json()["results"][0]["content"], "query-c")
         self.assertEqual([(r["channel"], r["query"]) for r in trace["retrievals"]],
                          [("vector", "query-a"), ("vector", "query-b"), ("vector", "query-c"), ("bm25", "query-a")])
@@ -163,16 +158,16 @@ class EnhancedSearchTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.call("knowledge_search", params, CONTEXT)
         old_ready = asyncio.Event()
         release_old = asyncio.Event()
-        run_handler = self.manager._run_handler
+        mcp_call = self.client.call
 
-        async def hold_old_search(tool, args, context):
-            result = await run_handler(tool, args, context)
+        async def hold_old_search(name, args, context):
+            result = await mcp_call(name, args, context)
             if context.get("tool_use_id") == "old-search":
                 old_ready.set()
                 await release_old.wait()
             return result
 
-        with patch.object(self.manager, "_run_handler", side_effect=hold_old_search):
+        with patch.object(self.client, "call", side_effect=hold_old_search):
             old_task = asyncio.create_task(self.manager.call(
                 "knowledge_search", params, {**CONTEXT, "tool_use_id": "old-search"}, use_cache=False))
             try:

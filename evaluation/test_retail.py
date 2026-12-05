@@ -20,18 +20,24 @@ class RetailTests(unittest.IsolatedAsyncioTestCase):
         task = next(t for t in get_tasks('train') if t.id == '0')
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            client = ToolMCPClient(log_dir=directory, catalog=catalog(get_environment()),
+            policies = catalog(get_environment())
+            client = ToolMCPClient(log_dir=directory, catalog=policies,
                 server_args=['-m', 'evaluation.retail'],
                 server_env={'ECHOMIND_EVAL_DIR': temp, 'TAU2_DATA_DIR': os.environ['TAU2_DATA_DIR']})
             try:
                 await client.start()
                 # Execute official reference actions only to verify plumbing and scoring.
                 for i, action in enumerate(task.evaluation_criteria.actions):
+                    role = policies[action.name].scopes[0]
                     response = await client.call(action.name, action.arguments, dict(
                         user_id='test', conv_id='test', request_id='test',
-                        agent_type='general', tool_use_id=f'test-{i}'))
+                        agent_type=role, tool_use_id=f'test-{i}'))
                     self.assertTrue(response['success'], response['error'])
                 self.assertNotEqual(client.server_pid, os.getpid())
+                write = next(name for name, policy in policies.items() if policy.review)
+                denied = await client.call(write, {}, dict(user_id='test', conv_id='test', request_id='test',
+                                                          agent_type='investigator', tool_use_id='denied'))
+                self.assertEqual(denied['execution_status'], 'rejected')
             finally:
                 await client.close()
             messages = [TypeAdapter(Message).validate_json(line)

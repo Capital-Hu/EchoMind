@@ -11,6 +11,7 @@ import pathlib
 import sys
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 
@@ -49,7 +50,7 @@ BANNER = r"""
 """
 
 # ── 全局组件（lifespan 中初始化）─────────────────────────────────────────────
-_orchestrator = None
+_runtime      = None
 _memory       = None
 _tool_manager = None
 _monitor      = None
@@ -79,11 +80,9 @@ async def _create_tool_manager(cfg):
     from tooling.mcp_client import ToolMCPClient
     from tooling.tool_manager import MCPToolManager
 
-    manager = MCPToolManager()
-    manager.mcp_client = ToolMCPClient(llm_config=cfg)
+    manager = MCPToolManager(ToolMCPClient(llm_config=cfg))
     try:
-        await manager.mcp_client.start()
-        manager.attach_mcp(manager.mcp_client)
+        await manager.start()
         stats = await manager.call("knowledge_stats", {}, _tool_context("admin", "startup"), use_cache=False)
         if not stats.success:
             raise RuntimeError(f"MCP 知识服务未就绪: {stats.error}")
@@ -107,59 +106,61 @@ async def _admin_tool_call(name, params):
     return result.data
 
 
+def _create_skills():
+    from core.skill_loader import SkillManager
+
+    skills = SkillManager(os.getenv("ECHOMIND_SKILLS_DIR", str(pathlib.Path(_ROOT) / "skills")))
+    skills.load()
+    return skills
+
+
+def _create_runtime(cfg, tool_manager, skills):
+    from anthropic import AsyncAnthropic
+    from agents.roles import DEMO_POLICY
+    from agents.runtime import AgentRuntime
+
+    client = AsyncAnthropic(**{k: v for k, v in cfg.items() if k != "model"})
+    return AgentRuntime(client, cfg["model"], tool_manager, policy=DEMO_POLICY, skills=skills,
+                        turn_llm_budget=int(os.getenv("ECHOMIND_TURN_LLM_BUDGET", "24")),
+                        clock=lambda: datetime.now(timezone.utc))
+
+
+def _create_memory(cfg, *, redis_url, chroma_host, chroma_path):
+    from memory.conversation_memory import MemoryManager
+
+    return MemoryManager(
+        redis_url=redis_url, chroma_host=chroma_host, chroma_port=int(os.getenv("CHROMA_PORT", "8000")),
+        chroma_path=chroma_path,
+        cross_conv_history=os.getenv("MEMORY_CROSS_CONV_HISTORY", "true").lower() == "true",
+        api_key=cfg["api_key"], base_url=cfg.get("base_url"), model=cfg["model"],
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _orchestrator, _memory, _tool_manager, _monitor, _skill_manager, _workflow
+    global _runtime, _memory, _tool_manager, _monitor, _skill_manager, _workflow
 
     print(BANNER, flush=True)
-
-    from agents.agent_orchestrator import AgentOrchestrator
-    from memory.conversation_memory import MemoryManager
     from monitor.performance_monitor import PerformanceMonitor
-    from core.skill_loader import SkillManager
 
     cfg = _anthropic_cfg()
     logger.info(f"模型: {cfg['model']}  base_url: {cfg.get('base_url', '(官方)')}")
     logger.info(f"模型统一输出上限: {get_max_tokens()} tokens")
-
-    # Skills：启动时从目录加载业务能力说明，并在 Agent 调用 LLM 时动态注入。
-    skills_dir = os.getenv("ECHOMIND_SKILLS_DIR", str(pathlib.Path(_ROOT) / "skills"))
-    _skill_manager = SkillManager(
-        root_dir=skills_dir,
-        max_prompt_chars=int(os.getenv("ECHOMIND_SKILLS_MAX_PROMPT_CHARS", "5000")),
-    )
-    _skill_manager.load()
-
-    # Agent 编排器
-    _orchestrator = AgentOrchestrator(
-        api_key=cfg["api_key"],
-        base_url=cfg.get("base_url"),
-        model=cfg["model"],
-        skill_manager=_skill_manager,
-    )
-
-    # 记忆管理器（Redis 工作记忆 + ChromaDB 情景记忆/用户画像）
-    _memory = MemoryManager(
-        redis_url=os.getenv("REDIS_URL", "redis://redis:6379/0"),
-        chroma_host=os.getenv("CHROMA_HOST", "chromadb"),
-        chroma_port=int(os.getenv("CHROMA_PORT", "8000")),
-        chroma_path=os.getenv("CHROMA_PERSIST_DIRECTORY", "/app/data/chroma"),
-        cross_conv_history=os.getenv("MEMORY_CROSS_CONV_HISTORY", "true").lower() == "true",
-        api_key=cfg["api_key"],
-        base_url=cfg.get("base_url"),
-        model=cfg["model"],
-    )
+    _skill_manager = _create_skills()
+    _memory = _create_memory(cfg, redis_url=os.getenv("REDIS_URL", "redis://redis:6379/0"),
+                             chroma_host=os.getenv("CHROMA_HOST", "chromadb"),
+                             chroma_path=os.getenv("CHROMA_PERSIST_DIRECTORY", "/app/data/chroma"))
 
     async with AsyncExitStack() as resources:
         resources.push_async_callback(_memory.close)
         _tool_manager = await _create_tool_manager(cfg)
         resources.push_async_callback(_tool_manager.close)
-        _orchestrator.set_tool_manager(_tool_manager)
+        _runtime = _create_runtime(cfg, _tool_manager, _skill_manager)
+        resources.push_async_callback(_runtime.client.close)
 
-        # 性能监控（可选启动 Prometheus）
         prom_port = int(os.getenv("PROMETHEUS_PORT", "0")) or None
         _monitor = PerformanceMonitor(
-            orchestrator=_orchestrator,
+            runtime=_runtime,
             tool_manager=_tool_manager,
             interval_s=float(os.getenv("MONITOR_INTERVAL", "10")),
             webhook_url=os.getenv("ALERT_WEBHOOK_URL") or None,
@@ -168,7 +169,7 @@ async def lifespan(app: FastAPI):
         resources.push_async_callback(_monitor.stop)
         await _monitor.start()
 
-        _workflow = ChatWorkflow(_memory, _orchestrator)
+        _workflow = ChatWorkflow(_memory, _runtime)
         resources.push_async_callback(_workflow.close)
         await _workflow.start()
         logger.info("LangGraph checkpoint: %s", _workflow.path)
@@ -213,36 +214,26 @@ class WorkflowResumeRequest(BaseModel):
 class ChatResponse(BaseModel):
     conv_id:     str
     response:    str
-    intent:      str
-    intent_group: str = "other"
-    agent_type:  str
-    agent_types: List[str] = Field(default_factory=list)
-    primary_agent: str = ""
-    supporting_agents: List[str] = Field(default_factory=list)
-    routing_reason: str = ""
-    routing_confidence: float = 0.0
-    escalated:   bool
+    success:     bool                     # 前台 Agent 是否正常完成；失败时 response 为致歉文案
+    escalated:   bool                     # 本轮是否成功记录人工交接
     latency_ms:  float
-    knowledge_used: bool = False
-    entities: Dict[str, List[str]] = Field(default_factory=dict)
-    intent_confidence: float = 0.0
-    intent_source_scores: Dict[str, float] = Field(default_factory=dict)
-    problem_record: Dict[str, Any] = Field(default_factory=dict)
-    problem_record_error: str = ""
-    workflow: Dict[str, Any] = Field(default_factory=dict)
-    tools_used: List[str] = Field(default_factory=list)
-    tool_traces: List[Dict[str, Any]] = Field(default_factory=list)
+    agent_runs:  List[Dict[str, Any]]     # 本轮每个 Agent 的执行（含委派的子 Agent 和审核）
+    tool_traces: List[Dict[str, Any]]     # 所有 Agent 的 MCP 工具调用记录
+    usage:       Dict[str, int]
+    problem_record: Dict[str, Any]
+    problem_record_error: str
+    workflow:    Dict[str, Any]
 
 
 # ── 路由 ──────────────────────────────────────────────────────────────────────
 @app.get("/health")
 async def health():
-    if _orchestrator is None:
+    if _runtime is None:
         raise HTTPException(503, "服务未就绪")
     status = await _tool_manager.mcp_client.check_status()
     if not status["connected"]:
         raise HTTPException(503, "MCP 工具服务不可用")
-    return {"status": "ok", "agents": _orchestrator.get_stats(), "mcp": status}
+    return {"status": "ok", "agents": _runtime.get_stats(), "mcp": status}
 
 
 @app.get("/skills", tags=["Skills"])
@@ -258,9 +249,7 @@ async def reload_skills():
     """运行时重新扫描 Skill 目录，不需要重启服务。"""
     if _skill_manager is None:
         raise HTTPException(503, "Skills 未初始化")
-    _skill_manager.reload()
-    if _orchestrator is not None:
-        _orchestrator.set_skill_manager(_skill_manager)
+    _skill_manager.load()
     return _skill_manager.summary()
 
 
@@ -340,7 +329,7 @@ async def search(query: str, top_k: int = 5):
         validate_arguments(CATALOG["knowledge_search"].schema, params)
     except (ValidationError, ValueError) as ex:
         raise HTTPException(422, ex.message if isinstance(ex, ValidationError) else str(ex)) from ex
-    result = await _tool_manager.call("knowledge_search", params, _tool_context("general", "search-api"), use_cache=False)
+    result = await _tool_manager.call("knowledge_search", params, _tool_context("admin", "search-api"), use_cache=False)
     if not result.success:
         raise HTTPException(503, result.error or "知识检索失败")
     return {"query": query, "results": result.data, "reranked": result.reranked,
@@ -442,41 +431,20 @@ async def _cli(user_id: str = "cli_user", conv_id: Optional[str] = None):
     print(BANNER)
     print("EchoMind CLI — 输入 quit 退出，/resume 恢复未完成请求\n")
 
-    from agents.agent_orchestrator import AgentOrchestrator
-    from memory.conversation_memory import MemoryManager
-    from core.skill_loader import SkillManager
-
     cfg = _anthropic_cfg()
-    skill_manager = SkillManager(
-        root_dir=os.getenv("ECHOMIND_SKILLS_DIR", str(pathlib.Path(_ROOT) / "skills")),
-        max_prompt_chars=int(os.getenv("ECHOMIND_SKILLS_MAX_PROMPT_CHARS", "5000")),
-    )
-    skill_manager.load()
-    orch = AgentOrchestrator(
-        api_key=cfg["api_key"],
-        base_url=cfg.get("base_url"),
-        model=cfg["model"],
-        skill_manager=skill_manager,
-    )
-    mem  = MemoryManager(
-        redis_url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
-        chroma_host=os.getenv("CHROMA_HOST", "localhost"),
-        chroma_port=int(os.getenv("CHROMA_PORT", "8000")),
-        chroma_path=os.getenv("CHROMA_PERSIST_DIRECTORY", "/tmp/chroma"),
-        cross_conv_history=os.getenv("MEMORY_CROSS_CONV_HISTORY", "true").lower() == "true",
-        api_key=cfg["api_key"],
-        base_url=cfg.get("base_url"),
-        model=cfg["model"],
-    )
+    mem = _create_memory(cfg, redis_url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+                         chroma_host=os.getenv("CHROMA_HOST", "localhost"),
+                         chroma_path=os.getenv("CHROMA_PERSIST_DIRECTORY", "/tmp/chroma"))
 
     async with AsyncExitStack() as resources:
         resources.push_async_callback(mem.close)
         tools = await _create_tool_manager(cfg)
         resources.push_async_callback(tools.close)
-        orch.set_tool_manager(tools)
+        runtime = _create_runtime(cfg, tools, _create_skills())
+        resources.push_async_callback(runtime.client.close)
         conv_id = conv_id or str(uuid.uuid4())
         print(f"当前会话：{conv_id}（重启时可用 --conv-id 接续）")
-        workflow = ChatWorkflow(mem, orch)
+        workflow = ChatWorkflow(mem, runtime)
         resources.push_async_callback(workflow.close)
         await workflow.start()
         while True:
@@ -488,7 +456,8 @@ async def _cli(user_id: str = "cli_user", conv_id: Optional[str] = None):
                 break
             try:
                 result = await workflow.resume(user_id, conv_id) if msg == "/resume" else await workflow.handle_turn(msg, user_id, conv_id)
-                print(f"\nEchoMind [{result['agent_type']}]: {result['response']}\n")
+                agents = " → ".join(run["agent"] for run in result["agent_runs"])
+                print(f"\nEchoMind [{agents}]: {result['response']}\n")
                 if result["problem_record_error"]:
                     print(f"处理记录：{result['problem_record_error']}\n")
             except (WorkflowConflict, WorkflowExecutionError) as ex:

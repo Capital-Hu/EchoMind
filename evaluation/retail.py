@@ -6,20 +6,29 @@ from pathlib import Path
 from mcp.server.stdio import stdio_server
 from tau2.data_model.message import AssistantMessage, ToolCall
 from tau2.domains.retail.environment import get_environment
+from tau2.environment.toolkit import ToolType
 
 from tooling.mcp_protocol import ToolPolicy
 from tooling.mcp_server import build_server
 
 
+HANDOFF_TOOL = 'transfer_to_human_agents'
+
+
 def catalog(environment):
-    return {
-        tool.name: ToolPolicy(
-            tool.openai_schema['function']['description'],
-            tool.openai_schema['function']['parameters'],
-            ('general', 'billing', 'technical', 'escalation'),
-        )
-        for tool in environment.get_tools()
-    }
+    """按 τ² 自身的 READ/WRITE 标注分配角色：查询给只读子 Agent，写操作只给前台并强制审核。"""
+    policies = {}
+    for tool in environment.get_tools():
+        kind = environment.tools.tool_type(tool.name)
+        description = tool.openai_schema['function']['description']
+        parameters = tool.openai_schema['function']['parameters']
+        if tool.name == HANDOFF_TOOL:
+            policies[tool.name] = ToolPolicy(description, parameters, ('concierge',), write=True)
+        elif kind == ToolType.WRITE:
+            policies[tool.name] = ToolPolicy(description, parameters, ('concierge',), write=True, review=True)
+        else:
+            policies[tool.name] = ToolPolicy(description, parameters, ('investigator', 'reviewer'))
+    return policies
 
 
 class Retail:

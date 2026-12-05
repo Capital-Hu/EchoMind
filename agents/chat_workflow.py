@@ -7,7 +7,6 @@ import logging
 import os
 import uuid
 from dataclasses import asdict
-from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, TypedDict
 
@@ -17,8 +16,6 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 
-from agents.agent_orchestrator import Request
-from core.intent_recognizer import IntentCategory, UrgencyLevel
 from memory.problem_record import render_problem_record
 
 logger = logging.getLogger(__name__)
@@ -29,16 +26,6 @@ def checkpoint_path() -> Path:
     return Path(os.getenv("WORKFLOW_CHECKPOINT_PATH", str(default))).expanduser().resolve()
 
 
-def _json_value(value):
-    if isinstance(value, Enum):
-        return value.value
-    if isinstance(value, dict):
-        return {key: _json_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_value(item) for item in value]
-    return value
-
-
 class ChatState(TypedDict):
     user_id: str
     conv_id: str
@@ -46,13 +33,11 @@ class ChatState(TypedDict):
     message: str
     phase: str
     node_path: List[str]
-    context: str
+    memory_text: str
     recent: List[Dict[str, str]]
-    history: List[Dict[str, str]]
     problem_record: Dict[str, Any]
     problem_record_error: str
-    intent: Dict[str, Any]
-    agent_result: Dict[str, Any]
+    turn: Dict[str, Any]
     response: Dict[str, Any]
 
 
@@ -66,13 +51,12 @@ class WorkflowExecutionError(RuntimeError):
 
 class ChatWorkflow:
     NODES = (
-        "load_context", "prepare_problem", "recognize_intent",
-        "run_agent", "save_problem_reply", "save_exchange",
+        "load_context", "prepare_problem", "run_agents", "save_problem_reply", "save_exchange",
     )
 
-    def __init__(self, memory, orchestrator, path=None):
+    def __init__(self, memory, runtime, path=None):
         self.memory = memory
-        self.orchestrator = orchestrator
+        self.runtime = runtime
         self.path = Path(path).resolve() if path is not None else checkpoint_path()
         if self.path == Path(memory.problem_records.store.path).resolve():
             raise ValueError("checkpoint 必须与问题处理记录使用不同数据库文件")
@@ -145,9 +129,8 @@ class ChatWorkflow:
                 state = {
                     "user_id": user_id, "conv_id": conv_id, "request_id": request_id,
                     "message": message, "phase": "started", "node_path": [],
-                    "context": "", "recent": [], "history": [], "problem_record": {},
-                    "problem_record_error": "", "intent": {},
-                    "agent_result": {}, "response": {},
+                    "memory_text": "", "recent": [], "problem_record": {},
+                    "problem_record_error": "", "turn": {}, "response": {},
                 }
                 return await self._invoke(state, state, resumed=False)
 
@@ -225,71 +208,46 @@ class ChatWorkflow:
 
     async def _load_context(self, state):
         context = await self.memory.get_context(state["user_id"], state["conv_id"], query=state["message"])
-        recent = [{"role": message.role.value, "content": message.content}
-                  for message in context.recent_messages[-5:]]
-        return self._step(state, "load_context", "context_loaded", context=context.to_prompt_text(), recent=recent)
+        recent = [{"role": message.role.value, "content": message.content} for message in context.recent_messages]
+        return self._step(state, "load_context", "context_loaded",
+                          memory_text=context.to_prompt_text(), recent=recent)
 
     async def _prepare_problem(self, state):
         prepared = await self.memory.problem_records.prepare(
             state["user_id"], state["conv_id"], state["message"], state["recent"][-4:],
             operation_id=state["request_id"],
         )
-        record_text = render_problem_record(prepared.record)
-        history = state["recent"]
-        if record_text:
-            history = [{"role": "system", "content": record_text}] + history[-2:]
-        context = "\n\n".join(part for part in (state["context"], record_text) if part)
-        return self._step(state, "prepare_problem", "problem_prepared", context=context, history=history,
+        memory_text = "\n\n".join(part for part in (state["memory_text"], render_problem_record(prepared.record)) if part)
+        return self._step(state, "prepare_problem", "problem_prepared", memory_text=memory_text,
                           problem_record=prepared.record, problem_record_error=prepared.error)
 
-    async def _recognize_intent(self, state):
-        result = await self.orchestrator.recognize_intent(state["message"], history=state["history"] or None)
-        return self._step(state, "recognize_intent", "intent_recognized", intent={
-            "intent": result.intent.value, "urgency": result.urgency.value,
-            "intent_group": result.intent_group, "confidence": result.confidence,
-            "entities": result.entities, "source_scores": result.source_scores,
-        })
-
-    async def _run_agent(self, state):
-        intent = state["intent"]
-        request = Request(
-            message=state["message"], user_id=state["user_id"], conv_id=state["conv_id"],
-            request_id=state["request_id"], context=state["context"],
-            history=state["history"] or None, entities=intent["entities"],
-            intent=IntentCategory(intent["intent"]), intent_group=intent["intent_group"],
-            urgency=UrgencyLevel(intent["urgency"]), intent_confidence=intent["confidence"],
+    async def _run_agents(self, state):
+        result = await self.runtime.run_turn(
+            message=state["message"], history=state["recent"], memory_text=state["memory_text"],
+            user_id=state["user_id"], conv_id=state["conv_id"], request_id=state["request_id"],
         )
-        result = await self.orchestrator.run(request)
-        return self._step(state, "run_agent", "answered", agent_result=_json_value(asdict(result)))
+        return self._step(state, "run_agents", "answered", turn=asdict(result))
 
     async def _save_problem_reply(self, state):
-        result = state["agent_result"]
+        turn = state["turn"]
         recorded = await self.memory.problem_records.finish(
-            state["user_id"], state["conv_id"], state["problem_record"],
-            result["response"], result["agent_type"], result["agent_types"],
-            tool_traces=result["tool_traces"], request_id=state["request_id"],
+            state["user_id"], state["conv_id"], state["problem_record"], turn["reply"],
+            [run["agent"] for run in turn["agent_runs"]],
+            tool_traces=turn["tool_traces"], request_id=state["request_id"],
         )
         return self._step(state, "save_problem_reply", "problem_saved", problem_record=recorded.record,
                           problem_record_error=state["problem_record_error"] or recorded.error)
 
     async def _save_exchange(self, state):
-        result, intent = state["agent_result"], state["intent"]
+        turn = state["turn"]
         await self.memory.save_exchange_once(
-            state["user_id"], state["conv_id"], state["message"], result["response"], state["request_id"],
+            state["user_id"], state["conv_id"], state["message"], turn["reply"], state["request_id"],
         )
         response = {
-            "conv_id": state["conv_id"], "response": result["response"],
-            "intent": result["intent"] or "other", "intent_group": intent["intent_group"],
-            "agent_type": result["agent_type"], "agent_types": result["agent_types"],
-            "primary_agent": result["primary_agent"] or result["agent_type"],
-            "supporting_agents": result["supporting_agents"], "routing_reason": result["routing_reason"],
-            "routing_confidence": result["routing_confidence"], "escalated": result["escalated"],
-            "latency_ms": round(result["latency_ms"], 1),
-            "knowledge_used": result["knowledge_used"],
-            "tools_used": result["tools_used"], "tool_traces": result["tool_traces"],
-            "entities": intent["entities"], "intent_confidence": round(intent["confidence"], 4),
-            "intent_source_scores": intent["source_scores"], "problem_record": state["problem_record"],
-            "problem_record_error": state["problem_record_error"],
+            "conv_id": state["conv_id"], "response": turn["reply"], "success": turn["success"],
+            "escalated": turn["escalated"], "latency_ms": turn["latency_ms"],
+            "agent_runs": turn["agent_runs"], "tool_traces": turn["tool_traces"], "usage": turn["usage"],
+            "problem_record": state["problem_record"], "problem_record_error": state["problem_record_error"],
         }
         return self._step(state, "save_exchange", "complete", response=response)
 
