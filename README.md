@@ -64,6 +64,8 @@ curl -X POST http://localhost:8000/chat \
   -d '{"message":"How can I check my order?","user_id":"u1001","conv_id":"demo-chat","client_request_id":"message-1"}'
 ```
 
+`POST /chat/stream` takes the same body and streams Server-Sent Events: workflow stages, agent and tool start/end, reviewer decisions, the concierge's reply as text deltas, then the full response in a final `done` event.
+
 Keep `user_id` and `conv_id` for follow-up messages. Use a new `client_request_id` for each new message, and reuse it when retrying that same message. Responses include the reply, the agent runs (who delegated what, reviewer decisions), token usage, workflow progress, and tool traces.
 
 Upload sample knowledge:

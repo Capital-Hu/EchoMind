@@ -16,6 +16,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 
+from agents import events
 from memory.problem_record import render_problem_record
 
 logger = logging.getLogger(__name__)
@@ -92,7 +93,7 @@ class ChatWorkflow:
                 await saver.setup()
                 builder = StateGraph(ChatState)
                 for name in self.NODES:
-                    builder.add_node(name, getattr(self, "_" + name))
+                    builder.add_node(name, self._staged(name))
                 builder.add_edge(START, self.NODES[0])
                 for before, after in zip(self.NODES, self.NODES[1:]):
                     builder.add_edge(before, after)
@@ -102,6 +103,14 @@ class ChatWorkflow:
             except BaseException:
                 await connection.close()
                 raise
+
+    def _staged(self, name):
+        node = getattr(self, "_" + name)
+
+        async def run(state):
+            events.emit({"type": "stage", "stage": name})
+            return await node(state)
+        return run
 
     async def handle_turn(self, message: str, user_id: str, conv_id: str, request_id=None):
         await self.start()

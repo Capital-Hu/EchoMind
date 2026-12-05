@@ -10,6 +10,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
+from agents import events
 from core.llm_utils import extract_text_content, get_max_tokens
 
 logger = logging.getLogger(__name__)
@@ -156,9 +157,12 @@ class LoopResult:
 
 class AgentLoop:
     def __init__(self, client, model: str, toolbox: Toolbox, budget: TurnBudget, *,
-                 max_rounds: int, max_tool_calls: int, reserve: int = 0):
+                 max_rounds: int, max_tool_calls: int, reserve: int = 0,
+                 run_id: str = "", stream_text: bool = False):
+        """stream_text：有事件接收方时流式调用模型，并把文字增量作为 delta 事件发出（只用于面向用户的前台）。"""
         self.client, self.model, self.toolbox, self.budget = client, model, toolbox, budget
         self.max_rounds, self.max_tool_calls, self.reserve = max_rounds, max_tool_calls, reserve
+        self.run_id, self.stream_text = run_id, stream_text
 
     async def run(self, *, messages, system: str, context: Dict[str, Any]) -> LoopResult:
         messages = copy.deepcopy(messages)
@@ -179,7 +183,10 @@ class AgentLoop:
                 if definitions:
                     kwargs["tools"] = copy.deepcopy(definitions)
                     kwargs["tool_choice"] = {"type": "none" if final_round else "auto"}
-                response = await self.client.messages.create(**kwargs)
+                if self.stream_text and events.active():
+                    response = await self._stream(kwargs)
+                else:
+                    response = await self.client.messages.create(**kwargs)
                 usage.llm_calls += 1
                 usage.input_tokens += getattr(response.usage, "input_tokens", 0) or 0
                 usage.output_tokens += getattr(response.usage, "output_tokens", 0) or 0
@@ -217,6 +224,9 @@ class AgentLoop:
                         runnable.append(call)
                     count += 1
                 timings: Dict[str, tuple[float, float]] = {}
+                for call in runnable:
+                    events.emit({"type": "tool_start", "run_id": self.run_id, "agent": context["agent_type"],
+                                 "tool": call["name"], "tool_use_id": call["id"]})
                 reads = [call for call in runnable if not self.toolbox.is_write(call["name"])]
                 writes = [call for call in runnable if self.toolbox.is_write(call["name"])]
                 read_results = await asyncio.gather(*(self._execute(call, context, timings) for call in reads))
@@ -246,6 +256,9 @@ class AgentLoop:
                         "subagent": outcome.subagent.to_dict() if outcome.subagent else None,
                         "review": outcome.review.to_dict() if outcome.review else None,
                     })
+                    events.emit({"type": "tool_end", "run_id": self.run_id, "agent": context["agent_type"],
+                                 "tool": call.get("name"), "tool_use_id": call["id"], "success": outcome.success,
+                                 "status": outcome.execution_status, "error": outcome.error})
                     logger.info("工具调用 request_id=%s agent=%s tool=%s success=%s",
                                 context["request_id"], context["agent_type"], call.get("name"), outcome.success)
                     results.append({"type": "tool_result", "tool_use_id": call["id"],
@@ -253,6 +266,18 @@ class AgentLoop:
                 messages.append({"role": "user", "content": results})
         except Exception as ex:
             raise AgentLoopError(str(ex), traces, usage) from ex
+
+    async def _stream(self, kwargs):
+        streamed = False
+        async with self.client.messages.stream(**kwargs) as stream:
+            async for text in stream.text_stream:
+                streamed = True
+                events.emit({"type": "delta", "run_id": self.run_id, "text": text})
+            response = await stream.get_final_message()
+        # 这一轮的文字后面跟着工具调用，说明还不是最终回复，通知前端丢弃已显示的草稿。
+        if streamed and any(getattr(block, "type", None) == "tool_use" for block in response.content):
+            events.emit({"type": "reset", "run_id": self.run_id})
+        return response
 
     async def _execute(self, call, context, timings) -> ToolOutcome:
         started = time.time()

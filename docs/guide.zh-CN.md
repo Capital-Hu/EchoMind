@@ -331,6 +331,7 @@ http://localhost/docs
 |------|------|----------|------|----------|
 | `GET` | `/health` | 无 | 健康检查，返回服务状态、各角色统计和 MCP 状态 | 启动后确认服务可用 |
 | `POST` | `/chat` | JSON Body | 主对话接口，完成记忆读取、问题记录、多 Agent 协作、记忆写入 | 业务主链路 |
+| `POST` | `/chat/stream` | JSON Body | 与 `/chat` 相同的一轮对话，以 SSE 推送过程事件和回复增量 | 前端实时展示 |
 | `GET` | `/workflow/status` | Query 参数 | 查看当前请求已保存的进度与下一步 | 排查中断位置 |
 | `POST` | `/workflow/resume` | JSON Body | 从持久化进度继续最后一条未完成请求 | 重启或异常后恢复 |
 | `GET` | `/monitor` | 无 | 查看 Agent/工具统计、告警和优化建议 | 观察在线表现 |
@@ -442,6 +443,32 @@ curl http://localhost:8000/health
 | `usage` | 本轮模型调用次数、输入/输出 token 和预算上限 |
 | `problem_record` | 更新后的问题处理记录 |
 | `workflow` | 请求编号、checkpoint 编号、执行路径及恢复/缓存标记 |
+
+### 5.5 `/chat/stream`
+
+请求体与 `/chat` 相同，响应是 `text/event-stream`。每个事件的 `data` 是 JSON，`type` 与 SSE 的 `event` 名一致：
+
+| 事件 | 含义 |
+|---|---|
+| `start` | 本轮使用的 `conv_id` |
+| `stage` | 进入工作流节点：`load_context`、`prepare_problem`、`run_agents`、`save_problem_reply`、`save_exchange` |
+| `agent_start` / `agent_end` | 某个 Agent 开始 / 结束；`run_id` 区分同一角色的多次执行，子 Agent 带收到的 `task` |
+| `tool_start` / `tool_end` | 工具调用起止（含 `delegate`、`load_skill`），`status` 为 `succeeded`、`failed` 或 `refused` |
+| `review` | reviewer 对写操作的结论和理由 |
+| `delta` | concierge 回复的文字增量（只有前台流式调用模型，子 Agent 和审核不流式） |
+| `reset` | 前台这一轮的文字后面跟着工具调用，不是最终回复，丢弃已显示的草稿 |
+| `done` | 完整的 `ChatResponse`，与 `/chat` 返回相同 |
+| `error` | `status`（409 冲突 / 503 中断 / 500）和 `detail` |
+
+这一轮在独立任务里执行，客户端断开不会中断处理；用同一 `client_request_id` 重试会直接收到 `start` 和 `done`。
+
+```bash
+curl -N -X POST http://localhost:8000/chat/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"message":"订单 ORD-DEMO-1002 买了什么","user_id":"u1001","client_request_id":"stream-1"}'
+```
+
+实现：`agents/events.py` 用 ContextVar 传递事件接收方，LangGraph 节点和并发的子 Agent 都能拿到；没有接收方时（`/chat`、CLI、测试、评测）不发事件，concierge 也照常非流式调用模型。
 
 ### 多 Agent 运行时
 

@@ -5,6 +5,7 @@ EchoMind 智能客服系统 — FastAPI 入口
 所有核心组件在 lifespan 中初始化，通过环境变量配置。
 """
 import asyncio
+import json
 import logging
 import os
 import pathlib
@@ -26,7 +27,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from jsonschema import ValidationError
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field
+from sse_starlette.sse import EventSourceResponse
 
+from agents import events
 from core.llm_utils import get_max_tokens
 from agents.chat_workflow import ChatWorkflow, WorkflowConflict, WorkflowExecutionError
 from tooling.mcp_protocol import CATALOG, validate_arguments
@@ -258,13 +261,63 @@ async def chat(req: ChatRequest):
     """LangGraph 持久化执行；用同一 client_request_id 重试可恢复或返回已完成结果。"""
     if _workflow is None:
         raise HTTPException(503, "服务未就绪")
-    conv_id = req.conv_id or (
+    return await _workflow_response(_workflow.handle_turn(
+        req.message, req.user_id, _conv_id(req), req.client_request_id,
+    ))
+
+
+_stream_turns: set = set()
+
+
+@app.post("/chat/stream")
+async def chat_stream(req: ChatRequest):
+    """与 /chat 相同的一轮对话，以 SSE 推送过程事件。
+
+    事件：start、stage、agent_start、agent_end、tool_start、tool_end、review、
+    delta（前台回复的文字增量）、reset（丢弃已显示的草稿），最后是 done（完整 ChatResponse）
+    或 error（status + detail）。这一轮在独立任务里执行，客户端断开不会中断；
+    用同一 client_request_id 重试会拿到已完成的结果。
+    """
+    if _workflow is None:
+        raise HTTPException(503, "服务未就绪")
+    conv_id = _conv_id(req)
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def turn():
+        with events.capture(queue.put_nowait):
+            try:
+                result = ChatResponse(**await _workflow.handle_turn(
+                    req.message, req.user_id, conv_id, req.client_request_id,
+                ))
+                queue.put_nowait({"type": "done", "response": result.model_dump()})
+            except WorkflowConflict as ex:
+                queue.put_nowait({"type": "error", "status": 409, "detail": str(ex)})
+            except WorkflowExecutionError as ex:
+                queue.put_nowait({"type": "error", "status": 503, "detail": str(ex)})
+            except Exception:
+                logger.exception("流式对话失败 conv_id=%s", conv_id)
+                queue.put_nowait({"type": "error", "status": 500, "detail": "服务内部错误"})
+
+    task = asyncio.create_task(turn())
+    _stream_turns.add(task)
+    task.add_done_callback(_stream_turns.discard)
+
+    async def stream():
+        yield {"event": "start", "data": json.dumps({"type": "start", "conv_id": conv_id})}
+        while True:
+            event = await queue.get()
+            yield {"event": event["type"], "data": json.dumps(event, ensure_ascii=False)}
+            if event["type"] in ("done", "error"):
+                return
+
+    return EventSourceResponse(stream())
+
+
+def _conv_id(req: ChatRequest) -> str:
+    return req.conv_id or (
         str(uuid.uuid5(uuid.NAMESPACE_URL, f"echomind:{req.user_id}:{req.client_request_id}"))
         if req.client_request_id else str(uuid.uuid4())
     )
-    return await _workflow_response(_workflow.handle_turn(
-        req.message, req.user_id, conv_id, req.client_request_id,
-    ))
 
 
 async def _workflow_response(call):

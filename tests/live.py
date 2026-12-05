@@ -47,11 +47,29 @@ class RecordingClient:
         record["ended"] = loop.time()
         return response
 
+    def stream(self, **kwargs):
+        record = {"kwargs": copy.deepcopy(kwargs), "stream": True}
+        self.requests.append(record)
+        return _RecordedStream(self._client.messages.stream(**kwargs), record)
+
     def by_system_prefix(self, prefix):
         return [r for r in self.requests if str(r["kwargs"].get("system", "")).startswith(prefix)]
 
     async def close(self):
         await self._client.close()
+
+
+class _RecordedStream:
+    def __init__(self, manager, record):
+        self._manager, self._record = manager, record
+
+    async def __aenter__(self):
+        self._record["started"] = asyncio.get_running_loop().time()
+        return await self._manager.__aenter__()
+
+    async def __aexit__(self, *exc):
+        self._record["ended"] = asyncio.get_running_loop().time()
+        return await self._manager.__aexit__(*exc)
 
 
 async def start_tools(stack: AsyncExitStack, directory: Path, config) -> MCPToolManager:

@@ -8,10 +8,12 @@
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+from agents import events
 from agents.loop import AgentLoop, AgentLoopError, AgentRun, LocalTool, ToolOutcome, Toolbox, TurnBudget, Usage
 from agents.roles import CONCIERGE, REVIEWER, ROLES, SUBAGENTS, AgentSpec
 
@@ -113,8 +115,12 @@ class AgentRuntime:
     async def _run(self, spec: AgentSpec, toolbox: Toolbox, budget: TurnBudget, *, reserve: int,
                    task: str, messages, system: str, context: Dict[str, Any]) -> AgentRun:
         run = AgentRun(agent=spec.name, task=task, started_at=time.time())
+        run_id = uuid.uuid4().hex[:12]
+        events.emit({"type": "agent_start", "run_id": run_id, "agent": spec.name,
+                     "task": "" if spec is CONCIERGE else task[:500]})
         loop = AgentLoop(self.client, self.model, toolbox, budget, max_rounds=spec.max_rounds,
-                         max_tool_calls=spec.max_tool_calls, reserve=reserve)
+                         max_tool_calls=spec.max_tool_calls, reserve=reserve,
+                         run_id=run_id, stream_text=spec is CONCIERGE)
         try:
             result = await loop.run(messages=messages, system=system, context=context)
             run.output, run.tool_traces, run.usage = result.content, result.tool_traces, result.usage
@@ -122,6 +128,8 @@ class AgentRuntime:
             logger.warning("%s 执行失败 request_id=%s: %s", spec.name, context["request_id"], ex)
             run.success, run.error, run.tool_traces, run.usage = False, str(ex), ex.tool_traces, ex.usage
         run.ended_at = time.time()
+        events.emit({"type": "agent_end", "run_id": run_id, "agent": spec.name, "success": run.success,
+                     "error": run.error, "duration_ms": round((run.ended_at - run.started_at) * 1000, 1)})
         stats = self.stats[spec.name]
         stats.runs += 1
         stats.failures += not run.success
@@ -193,6 +201,7 @@ class AgentRuntime:
         if run.success:
             approved, reason = _parse_verdict(run.output)
         self.review_decisions["approve" if approved else "reject"] += 1
+        events.emit({"type": "review", "tool": name, "approved": approved, "reason": reason})
         logger.info("审核 request_id=%s tool=%s approved=%s reason=%s", ctx["request_id"], name, approved, reason)
         return approved, reason, run
 

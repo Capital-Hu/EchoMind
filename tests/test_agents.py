@@ -11,6 +11,7 @@ from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
+from agents import events
 from agents.loop import Toolbox, TurnBudget
 from agents.roles import CONCIERGE, INVESTIGATOR, RESEARCHER, REVIEWER
 from tooling.business_store import normalize_display
@@ -119,6 +120,39 @@ class DelegationTests(LiveAgentCase):
         self.assertEqual(handoffs[-1]["agent_type"], "concierge")
         self.assertTrue(result.escalated)
         self.assertEqual(self.count("SELECT COUNT(*) FROM handoffs"), 1)
+
+
+class StreamingEventTests(LiveAgentCase):
+    async def test_events_mirror_the_turn_and_deltas_rebuild_the_reply(self):
+        received = []
+        with events.capture(received.append):
+            result = await self.turn("帮我看看订单 ORD-DEMO-1002 里买了什么")
+        self.assertTrue(result.success, result.error)
+        kinds = [event["type"] for event in received]
+
+        # 每个 Agent 执行都有成对的起止事件；每次工具调用都有起止事件。
+        starts = [e["agent"] for e in received if e["type"] == "agent_start"]
+        ends = [e["agent"] for e in received if e["type"] == "agent_end"]
+        self.assertEqual(sorted(starts), sorted(run["agent"] for run in result.agent_runs))
+        self.assertEqual(sorted(starts), sorted(ends))
+        mcp = lambda kind: sorted(e["tool"] for e in received if e["type"] == kind
+                                  and e["tool"] not in ("delegate", "load_skill"))
+        self.assertEqual(mcp("tool_start"), sorted(t["tool_name"] for t in result.tool_traces))
+        self.assertEqual(mcp("tool_end"), mcp("tool_start"))
+        self.assertIn("delegate", [e["tool"] for e in received if e["type"] == "tool_start"])
+
+        # 只有前台流式调用模型；最后一次 reset 之后的增量拼起来就是最终回复。
+        streamed = [r for r in self.client.requests if r.get("stream")]
+        self.assertTrue(streamed)
+        self.assertTrue(all(str(r["kwargs"]["system"]).startswith(CONCIERGE.prompt[:20]) for r in streamed))
+        last_reset = max((i for i, kind in enumerate(kinds) if kind == "reset"), default=-1)
+        text = "".join(e["text"] for e in received[last_reset + 1:] if e["type"] == "delta")
+        self.assertEqual(text.strip(), result.reply.strip())
+
+    async def test_without_a_sink_nothing_streams(self):
+        result = await self.turn("你好")
+        self.assertTrue(result.success, result.error)
+        self.assertFalse(any(r.get("stream") for r in self.client.requests))
 
 
 class HandoffConsentTests(LiveAgentCase):

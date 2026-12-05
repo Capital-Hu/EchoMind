@@ -13,7 +13,7 @@ h1{font-size:28px;letter-spacing:-1px;margin:0}h2{font-size:18px;margin:0 0 16px
 </style>
 </head>
 <body>
-<header><div><div class="brand">ECHOMIND / EVALUATION</div><h1>τ 零售评测</h1><p class="muted">官方任务 · 真实对话与工具执行 · 官方判分</p></div><a href="/docs">接口文档 ↗</a></header>
+<header><div><div class="brand">ECHOMIND / EVALUATION</div><h1>τ 零售评测</h1><p class="muted">官方任务 · 真实对话与工具执行 · 官方判分</p></div><a href="docs">接口文档 ↗</a></header>
 <main><div id="error" class="error" role="alert" hidden></div>
 <div class="grid"><aside><form id="form" class="card">
 <h2>新建评测</h2>
@@ -53,7 +53,7 @@ const labels={plan_only:'仅生成计划',planned:'准备中',running:'运行中
 let tasks=[],currentId='',detailSlot='',runs=[],ready=false,submitting=false,stoppingId='';
 function showError(error){$('error').textContent=error.message;$('error').hidden=false;}
 async function api(path,options={}){
- const response=await fetch('/eval/api'+path,{...options,headers:{'Content-Type':'application/json'}});
+ const response=await fetch('eval/api'+path,{...options,headers:{'Content-Type':'application/json'}});
  const data=await response.json();
  if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:JSON.stringify(data.detail||data));
  return data;
@@ -74,7 +74,7 @@ async function loadTasks(){
  $('tasks').replaceChildren(...tasks.map((task,i)=>{const o=new Option('Task '+task.id,task.id);o.selected=i===0;return o;}));
  ready=true;updateSelection();
 }
-function links(element,base,names){element.replaceChildren(...names.map(([name,label])=>{const a=document.createElement('a');a.href='/eval/api'+base+name;a.textContent=label;a.download=name;return a;}));}
+function links(element,base,names){element.replaceChildren(...names.map(([name,label])=>{const a=document.createElement('a');a.href='eval/api'+base+name;a.textContent=label;a.download=name;return a;}));}
 async function selectRun(id){
  currentId=id;detailSlot='';$('detail').hidden=true;history.replaceState(null,'','#'+id);
  await refreshRun();
