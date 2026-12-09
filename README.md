@@ -10,7 +10,7 @@ A multi-agent AI customer support system with persistent conversation memory, an
 - **Gates writes with a reviewer**: returns and human handoffs are checked by a reviewer agent against the dialogue and data before they execute. A handoff needs the user's request or consent; rejections go back to the concierge.
 - **Loads Skills on demand**: each role sees a catalog of Markdown Skills and loads full rules through a `load_skill` tool.
 - **Remembers context** through Redis working memory, ChromaDB conversation summaries and user profiles, and SQLite problem records.
-- **Calls tools** through a separate MCP process that enforces per-role scopes, so each agent can only call the tools its role allows.
+- **Calls tools** through a standard MCP host/server setup: servers are registered in `config/mcp.json` and their tools are discovered with `tools/list`; host-side permissions decide which agent can use which tool, and write tools pass a deterministic hook and a reviewer before they run.
 - **Searches knowledge** with query rewriting, vector and BM25 retrieval, RRF fusion, and LLM reranking.
 - **Resumes conversations** from LangGraph SQLite checkpoints, with request IDs for retries and recorded tool traces.
 - **Evaluates retail tasks** using a pinned official τ²-bench version, with a web interface for runs, progress, and results.
@@ -19,7 +19,7 @@ A multi-agent AI customer support system with persistent conversation memory, an
 HTTP /chat or CLI
   → LangGraph workflow: memory → problem record → agents → save
   → concierge ─ delegate ─▶ investigator / researcher (parallel, read-only)
-       └─ write tool ─▶ reviewer ─▶ MCP server (role scopes) → business SQLite
+       └─ write tool ─▶ hook ─▶ reviewer ─▶ business MCP server → business SQLite
   → Reply, agent runs, tool traces, memory updates, and checkpoints
 ```
 

@@ -10,7 +10,7 @@
 - **写操作审核**：退货和人工交接执行前由 reviewer Agent 对照对话和数据审核；转人工必须是用户主动要求或明确同意，不通过则把理由退回给前台。
 - **按需加载 Skills**：各角色在 system prompt 中只看到 Skills 目录，需要时通过 `load_skill` 工具读取全文。
 - **上下文记忆**：Redis 保存工作记忆，ChromaDB 保存会话摘要和用户画像，SQLite 保存问题处理记录。
-- **工具调用**：工具由独立 MCP 进程执行，服务端按角色 scope 校验，每个 Agent 只能调用本角色允许的工具。
+- **工具调用**：标准 MCP host / server 结构：`config/mcp.json` 登记 server，启动时 `tools/list` 动态发现工具；每个 Agent 能用的工具由 host 端权限决定，写操作执行前先过确定性 hook 再由 reviewer 审核。
 - **知识检索**：查询改写、向量与 BM25 召回、RRF 融合和 LLM 重排。
 - **中断恢复**：LangGraph SQLite checkpoint 保存节点进度，结合请求编号支持重试，并记录工具执行证据。
 - **零售评测**：接入固定版本的官方 τ²-bench，通过页面运行任务、查看进度和结果。
@@ -19,7 +19,7 @@
 HTTP /chat 或 CLI
   → LangGraph 工作流：记忆 → 问题记录 → Agents → 保存
   → concierge ─ delegate ─▶ investigator / researcher（并发、只读）
-       └─ 写工具 ─▶ reviewer 审核 ─▶ MCP Server（角色 scope）→ 业务 SQLite
+       └─ 写工具 ─▶ hook ─▶ reviewer 审核 ─▶ 业务 MCP Server → 业务 SQLite
   → 回复、Agent 调用链、工具证据、记忆更新与 checkpoint
 ```
 

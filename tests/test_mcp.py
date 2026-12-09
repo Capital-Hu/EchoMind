@@ -1,209 +1,195 @@
-"""真实官方 SDK、stdio、子进程；不连接外部模型或实际业务库。"""
+"""MCP host：真实官方 SDK、stdio 子进程；不连接外部模型。知识 server 用测试替身，业务 server 用生产实现。"""
 import asyncio
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import httpx
-import mcp.types as types
-from tooling.mcp_client import ToolMCPClient, MCPProtocolError, MCPTransportError
-from tooling.tool_manager import MCPToolManager
-from tooling.mcp_protocol import CATALOG
 
-CONTEXT = {"user_id": "test-user", "conv_id": "chat", "request_id": "mcp-1", "agent_type": "researcher"}
+from agents.permissions import ECHOMIND_PERMISSIONS
+from tests.servers import IDENTITY, business_server, fixture_knowledge_server, python_server, start_manager
+from tooling.mcp_host import MCPError, MCPHost, ServerConfig, load_config
+from tooling.tool_manager import ToolSettings
+
+ROOT = Path(__file__).resolve().parent.parent
+SEARCH = "mcp__knowledge__search"
 
 
-class MCPTests(unittest.IsolatedAsyncioTestCase):
+class ConfigTests(unittest.TestCase):
+    def write(self, config):
+        temp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        json.dump(config, temp)
+        temp.close()
+        self.addCleanup(os.unlink, temp.name)
+        return temp.name
+
+    def test_variables_defaults_and_missing_values(self):
+        path = self.write({"mcpServers": {"demo": {"command": "${PYTHON}", "args": ["-m", "${MODULE:-pkg.server}"],
+                                                   "env": {"KEY": "${KEY}", "EMPTY": "${UNSET:-}"}}}})
+        servers = load_config(path, {"PYTHON": "/bin/python", "KEY": "secret"})
+        self.assertEqual(servers["demo"], ServerConfig("demo", "/bin/python", ("-m", "pkg.server"),
+                                                       {"KEY": "secret", "EMPTY": ""}))
+        with self.assertRaisesRegex(ValueError, "缺少变量 KEY"):
+            load_config(path, {"PYTHON": "/bin/python"})
+
+    def test_server_names_cannot_break_tool_name_prefix(self):
+        path = self.write({"mcpServers": {"a__b": {"command": "x"}}})
+        with self.assertRaisesRegex(ValueError, "server 名"):
+            load_config(path, {})
+
+    def test_project_config_declares_both_servers(self):
+        servers = load_config(ROOT / "config" / "mcp.json", {"PYTHON": sys.executable, "ANTHROPIC_API_KEY": "k",
+                                                              "ANTHROPIC_MODEL": "m"})
+        self.assertEqual({name: server.args for name, server in servers.items()},
+                         {"knowledge": ("-m", "mcp_servers.knowledge"), "business": ("-m", "mcp_servers.business")})
+        self.assertEqual(servers["knowledge"].env["ANTHROPIC_API_KEY"], "k")
+        self.assertNotIn("ANTHROPIC_API_KEY", servers["business"].env)
+
+
+class HostTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.manager = MCPToolManager(self.make_client())
-        await self.manager.start()
-        self.client = self.manager.mcp_client
-
-    def make_client(self, **kwargs):
-        return ToolMCPClient(log_dir=self.temp.name, startup_timeout=5, call_timeout=3,
-                             server_args=["-m", "tests.fixture_mcp_server"], **kwargs)
+        self.directory = Path(self.temp.name)
+        self.manager = await start_manager(self.directory, fixture_knowledge_server(self.directory),
+                                           business_server(self.directory))
+        self.host = self.manager.host
 
     async def asyncTearDown(self):
         await self.manager.close()
         self.temp.cleanup()
 
-    async def call(self, query="退款规则", **context):
-        return await self.client.call("knowledge_search", {"query": query}, {**CONTEXT, **context})
+    async def search(self, query="退款规则", **identity):
+        return await self.manager.call(SEARCH, {"query": query}, {**IDENTITY, **identity}, use_cache=False)
 
-    async def test_handshake_discovery_and_receipt_come_from_another_process(self):
-        result = await self.call()
-        self.assertTrue(result["success"])
-        self.assertNotEqual(result["receipt"]["server_pid"], os.getpid())
-        self.assertEqual(result["receipt"]["request_id"], CONTEXT["request_id"])
-        self.assertEqual(self.client.status()["server_name"], "echomind-tools")
-        self.assertEqual({t.name for t in self.client.tools}, set(CATALOG))
+    async def test_tools_are_discovered_with_server_prefix_and_annotations(self):
+        self.assertEqual(set(self.manager.tools), {
+            "mcp__knowledge__search", "mcp__knowledge__add_documents", "mcp__knowledge__stats",
+            "mcp__business__customer_lookup", "mcp__business__order_list", "mcp__business__order_get",
+            "mcp__business__product_get", "mcp__business__return_prepare", "mcp__business__return_submit",
+            "mcp__business__return_status", "mcp__business__handoff_create", "mcp__business__handoff_status",
+            "mcp__business__stats"})
+        writes = {name for name, tool in self.manager.tools.items() if not tool.read_only}
+        self.assertEqual(writes, {"mcp__knowledge__add_documents", "mcp__business__return_prepare",
+                                  "mcp__business__return_submit", "mcp__business__handoff_create"})
+        self.assertEqual(self.manager.tools["mcp__business__order_get"].input_schema["required"], ["order_id"])
+        status = await self.host.check_status()
+        self.assertTrue(status["connected"])
+        self.assertEqual({name: server["server_name"] for name, server in status["servers"].items()},
+                         {"knowledge": "echomind-knowledge", "business": "echomind-business"})
+
+    async def test_admin_tools_are_not_given_to_any_agent(self):
         for role in ("concierge", "investigator", "researcher", "reviewer"):
-            self.assertEqual({t["name"] for t in self.manager.definitions(role)},
-                             {name for name, policy in CATALOG.items() if role in policy.scopes})
-        self.assertTrue((await self.client.check_status())["connected"])
+            with self.subTest(role=role):
+                allowed = {d["name"] for d in self.manager.definitions(lambda n: ECHOMIND_PERMISSIONS.allows(role, n))}
+                self.assertFalse(allowed & {"mcp__knowledge__add_documents", "mcp__knowledge__stats",
+                                            "mcp__business__stats"})
 
-    async def test_server_rejects_admin_tools_from_chat_scope(self):
-        result = await self.client.call("knowledge_add", {"documents": [{"title": "x", "content": "x"}]}, CONTEXT)
-        self.assertFalse(result["success"])
-        self.assertFalse(result["executed"])
-        self.assertEqual(result["execution_status"], "rejected")
+    async def test_identity_reaches_the_server_and_concurrent_calls_stay_separate(self):
+        users = ["u1001", "u1002"] * 3
+        results = await asyncio.gather(*[
+            self.manager.call("mcp__business__customer_lookup", {}, {**IDENTITY, "user_id": user, "request_id": f"r{i}"})
+            for i, user in enumerate(users)])
+        self.assertEqual([r.data["customer"]["app_user_id"] for r in results], users)
+        self.assertEqual(len({r.call_id for r in results}), len(users))
 
-    async def test_server_enforces_role_scopes_even_when_manager_is_bypassed(self):
-        cases = [("return_submit", {"preparation_id": "PREP-X"}, role) for role in ("investigator", "researcher", "reviewer")]
-        cases += [("order_list", {}, "concierge"), ("knowledge_search", {"query": "x"}, "concierge"),
-                  ("knowledge_search", {"query": "x"}, "investigator")]
-        for name, args, role in cases:
-            with self.subTest(tool=name, role=role):
-                result = await self.client.call(name, args, {**CONTEXT, "agent_type": role})
-                self.assertFalse(result["executed"])
-                self.assertEqual(result["execution_status"], "rejected")
-                self.assertIn("不允许", result["error"])
+    async def test_identity_cannot_be_overridden_through_arguments(self):
+        result = await self.manager.call("mcp__business__customer_lookup", {"user_id": "u1002"}, IDENTITY)
+        self.assertEqual(result.data["customer"]["app_user_id"], "u1001")
 
-    async def test_server_validates_params_even_when_client_manager_is_bypassed(self):
-        for args in ({"query": "x", "top_k": True}, {"query": "x", "top_k": 0},
-                     {"query": "x", "user_id": "victim"}, {"query": " "}):
-            result = await self.client.call("knowledge_search", args, CONTEXT)
-            self.assertFalse(result["success"])
-            self.assertFalse(result["executed"])
+    async def test_server_rejects_calls_without_identity(self):
+        response = await self.host.call("mcp__business__order_list", {}, identity={}, timeout=5)
+        self.assertTrue(response.isError)
+        self.assertIn("调用身份", response.content[0].text)
 
-    async def test_server_requires_private_session_token(self):
-        request = types.ClientRequest(types.CallToolRequest(method="tools/call", params=types.CallToolRequestParams(
-            name="knowledge_search", arguments={"query": "x"},
-            _meta={"echomind": {**CONTEXT, "call_id": "test", "session_token": "wrong"}},
-        )))
-        result = await self.client._session.send_request(request, types.CallToolResult)
-        self.assertTrue(result.isError)
-        self.assertFalse(result.structuredContent["executed"])
+    async def test_host_validates_params_before_sending(self):
+        for params in ({"query": "x", "top_k": True}, {"query": "x", "top_k": 0}, {"query": " "}, {"top_k": 1}):
+            with self.subTest(params=params):
+                result = await self.manager.call(SEARCH, params, IDENTITY)
+                self.assertEqual((result.success, result.status), (False, "rejected"))
+        unknown = await self.manager.call("mcp__knowledge__missing", {}, IDENTITY)
+        self.assertEqual(unknown.status, "rejected")
+        self.assertEqual(self.host.call_count, 0)
 
-    async def test_manager_checks_scope_and_params_before_transport(self):
-        start = self.client.call_count
-        invalid = await self.manager.call("knowledge_search", {"query": "x", "top_k": False}, CONTEXT)
-        forbidden = await self.manager.call("knowledge_add", {"documents": []}, CONTEXT)
-        self.assertFalse(invalid.success)
-        self.assertFalse(forbidden.success)
-        self.assertEqual(self.client.call_count, start)
+    async def test_server_still_validates_when_host_validation_is_bypassed(self):
+        response = await self.host.call("mcp__business__order_get", {"order_id": "bad id"}, identity=IDENTITY, timeout=5)
+        self.assertTrue(response.isError)
 
-    async def test_cache_preserves_original_receipt_and_does_not_dispatch_again(self):
-        first = await self.manager.call("knowledge_search", {"query": "x"}, {**CONTEXT, "tool_use_id": "a"})
-        calls = self.client.call_count
-        second = await self.manager.call("knowledge_search", {"query": "x"}, {**CONTEXT, "tool_use_id": "b"})
-        self.assertTrue(second.cached)
-        self.assertFalse(second.executed)
-        self.assertEqual(second.receipt, first.receipt)
-        self.assertEqual(self.client.call_count, calls)
+    async def test_cache_returns_the_original_call_without_dispatching(self):
+        first = await self.manager.call(SEARCH, {"query": "x"}, IDENTITY)
+        calls = self.host.call_count
+        second = await self.manager.call(SEARCH, {"query": "x"}, {**IDENTITY, "request_id": "r2"})
+        other_user = await self.manager.call(SEARCH, {"query": "x"}, {**IDENTITY, "user_id": "u1002"})
+        self.assertEqual(second.status, "cached")
+        self.assertEqual((second.data, second.call_id), (first.data, first.call_id))
+        self.assertEqual(other_user.status, "succeeded")
+        self.assertEqual(self.host.call_count, calls + 1)
 
-    async def test_concurrent_calls_keep_user_and_request_context_separate(self):
-        results = await asyncio.gather(*[self.call(str(i), user_id=f"user-{i}", request_id=f"r{i}") for i in range(8)])
-        for i, result in enumerate(results):
-            self.assertEqual(result["receipt"]["request_id"], f"r{i}")
-            self.assertEqual(result["receipt"]["user_id"], f"user-{i}")
+    async def test_write_tools_are_never_cached(self):
+        args = {"reason": "用户要求人工", "summary": "需要核实"}
+        with patch.dict(self.manager.settings, {"mcp__business__handoff_create": ToolSettings(cache_ttl=300)}):
+            first = await self.manager.call("mcp__business__handoff_create", args, IDENTITY)
+            again = await self.manager.call("mcp__business__handoff_create", args, IDENTITY)
+        self.assertEqual((first.status, again.status), ("succeeded", "succeeded"))
 
-    async def test_manager_call_reports_stdio_receipt_and_server_audit(self):
-        result = await self.manager.call("knowledge_search", {"query": "退款规则"},
-                                         {**CONTEXT, "request_id": "native-mcp", "tool_use_id": "t1"})
-        self.assertTrue(result.success)
-        self.assertNotEqual(result.receipt["server_pid"], os.getpid())
-        self.assertEqual(result.receipt["tool_use_id"], "t1")
-        rows = [json.loads(line) for line in (Path(self.temp.name) / "mcp-tools.jsonl").read_text().splitlines()]
-        received = [row for row in rows if row["event"] == "received"]
-        self.assertEqual(received[0]["context"]["request_id"], "native-mcp")
-        self.assertEqual(received[0]["arguments"], {"query": "退款规则"})
-        self.assertNotIn("session_token", json.dumps(rows))
-
-    async def test_handler_error_is_a_failed_result_not_a_transport_failure(self):
-        result = await self.call("__error__")
-        self.assertFalse(result["success"])
-        self.assertTrue(result["executed"])
-        self.assertEqual(result["execution_status"], "failed")
-        self.assertTrue((await self.call())["success"])
-
-    async def test_business_refusals_are_not_failures_and_never_open_the_breaker(self):
-        context = {**CONTEXT, "user_id": "u1001", "agent_type": "investigator"}
+    async def test_tool_errors_are_answers_and_do_not_open_the_breaker(self):
         for i in range(6):
-            result = await self.manager.call("order_get", {"order_id": "ORD-NOT-MINE"},
-                                             {**context, "request_id": f"refuse-{i}"}, use_cache=False)
-            self.assertFalse(result.success)
-            self.assertTrue(result.executed)
-            self.assertEqual(result.execution_status, "refused")
-            self.assertEqual(result.error, "未找到当前用户的该订单")
-        stats = self.manager.get_stats()["order_get"]
-        self.assertEqual((stats["total"], stats["refused"], stats["success_rate"]), (6, 6, 1.0))
-        self.assertEqual(stats["circuit_state"], "closed")
+            result = await self.manager.call("mcp__business__order_get", {"order_id": "ORD-NOT-MINE"},
+                                             {**IDENTITY, "request_id": f"refuse-{i}"})
+            self.assertEqual((result.success, result.status), (False, "error"))
+            self.assertIn("未找到当前用户的该订单", result.error)
+        failed = await self.search("__error__")
+        self.assertEqual(failed.status, "error")
+        self.assertEqual(failed.meta["echomind/search"]["retrievals"][0]["success"], False)
+        stats = self.manager.get_stats()["mcp__business__order_get"]
+        self.assertEqual((stats["total"], stats["errors"], stats["success_rate"], stats["circuit_state"]),
+                         (6, 6, 1.0, "closed"))
+        self.assertTrue((await self.search()).success)
 
-    async def test_process_exit_is_unknown_and_never_runs_a_local_fallback(self):
-        result = await self.manager.call("knowledge_search", {"query": "__exit__"}, CONTEXT)
-        self.assertFalse(result.success)
-        self.assertEqual(result.execution_status, "unknown")
-        self.assertFalse((await self.client.check_status())["connected"])
+    async def test_timeout_is_unknown_without_retry_and_connection_survives(self):
+        with patch.dict(self.manager.settings, {SEARCH: ToolSettings(timeout=0.2)}):
+            result = await self.search("__sleep__")
+        self.assertEqual((result.success, result.status), (False, "unknown"))
+        self.assertEqual(self.host.call_count, 1)
+        self.assertTrue((await self.search()).success)
+        self.assertTrue((await self.host.check_status())["connected"])
 
-    async def test_transport_timeout_is_unknown_without_automatic_retry(self):
-        self.client.call_timeout = 0.02
-        result = await self.manager.call("knowledge_search", {"query": "__sleep__"}, CONTEXT)
-        self.assertFalse(result.success)
-        self.assertEqual(result.execution_status, "unknown")
-        self.assertEqual(self.client.call_count, 1)
+    async def test_process_exit_is_unknown_and_marks_server_disconnected(self):
+        result = await self.search("__exit__")
+        self.assertEqual(result.status, "unknown")
+        status = await self.host.check_status()
+        self.assertFalse(status["servers"]["knowledge"]["connected"])
+        self.assertTrue(status["servers"]["business"]["connected"])
+        self.assertEqual((await self.search()).status, "unknown")
 
-    async def test_close_from_another_task_reaps_the_process(self):
-        pid = (await self.call())["receipt"]["server_pid"]
-        await asyncio.create_task(self.client.close())
+    async def test_close_reaps_server_processes(self):
+        pid = (await self.search("__pid__")).data["results"][0]["pid"]
+        self.assertNotEqual(pid, os.getpid())
+        await asyncio.create_task(self.manager.close())
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
-    async def test_child_does_not_inherit_model_keys_or_redis_secrets(self):
-        await self.client.close()
-        self.client = self.make_client()
+    async def test_child_only_sees_env_from_its_config(self):
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sentinel", "REDIS_PASSWORD": "sentinel", "REDIS_URL": "sentinel"}):
-            await self.client.start()
-        result = await self.call("__env__")
-        for key in ("ANTHROPIC_API_KEY", "REDIS_PASSWORD", "REDIS_URL"):
-            self.assertIs(result["data"][0][key], False)
-        await self.client.close()
-
-    async def test_model_config_is_forwarded_only_when_explicitly_supplied(self):
-        client = self.make_client(llm_config={"api_key": "test-key", "model": "test-model"})
+            manager = await start_manager(self.directory, fixture_knowledge_server(self.directory, ANTHROPIC_API_KEY="k"))
         try:
-            with patch.dict(os.environ, {"REDIS_PASSWORD": "sentinel", "REDIS_URL": "sentinel"}):
-                await client.start()
-            result = await client.call("knowledge_search", {"query": "__env__"}, CONTEXT)
-            self.assertTrue(result["data"][0]["ANTHROPIC_API_KEY"])
-            self.assertFalse(result["data"][0]["REDIS_PASSWORD"])
-            self.assertFalse(result["data"][0]["REDIS_URL"])
+            seen = (await manager.call(SEARCH, {"query": "__env__"}, IDENTITY)).data["results"][0]
         finally:
-            await client.close()
+            await manager.close()
+        self.assertEqual({key: seen[key] for key in ("ANTHROPIC_API_KEY", "REDIS_PASSWORD", "REDIS_URL")},
+                         {"ANTHROPIC_API_KEY": True, "REDIS_PASSWORD": False, "REDIS_URL": False})
 
-    async def test_discovery_rejects_wrong_tool_contract(self):
-        client = self.make_client(server_env={"FIXTURE_MODE": "wrong_tools"})
-        try:
-            with self.assertRaises(MCPTransportError):
-                await client.start()
-        finally:
-            await client.close()
+    async def test_server_exiting_before_handshake_fails_startup(self):
+        host = MCPHost({"broken": python_server("broken", "this_module_does_not_exist")},
+                       log_dir=self.directory, startup_timeout=5)
+        with self.assertRaises(MCPError):
+            await host.start()
+        self.assertFalse(host.connected)
 
-    async def test_process_exiting_before_handshake_fails_startup(self):
-        client = ToolMCPClient(log_dir=self.temp.name, startup_timeout=2,
-                               server_args=["-c", "raise SystemExit(4)"])
-        try:
-            with self.assertRaises(MCPTransportError):
-                await client.start()
-            self.assertFalse(client.status()["connected"])
-        finally:
-            await client.close()
-
-    async def test_inconsistent_structured_result_is_rejected(self):
-        client = self.make_client(server_env={"FIXTURE_MODE": "wrong_result"})
-        try:
-            await client.start()
-            with self.assertRaises(MCPProtocolError):
-                await client.call("knowledge_search", {"query": "x"}, CONTEXT)
-        finally:
-            await client.close()
-
-    async def test_http_knowledge_management_also_uses_the_mcp_process(self):
+    async def test_http_knowledge_management_goes_through_mcp(self):
         import api.main as api
         with patch.object(api, "_tool_manager", self.manager):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
@@ -213,4 +199,12 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(uploaded.json()["total_chunks"], 2)
                 stats = await client.get("/knowledge/stats")
                 self.assertEqual(stats.json()["total_chunks"], 2)
-        self.assertEqual(self.client.call_count, 3)
+                business = await client.get("/business/stats")
+                self.assertEqual(business.json()["path"], str((self.directory / "business.sqlite3").resolve()))
+                health = await client.get("/mcp/status")
+                self.assertTrue(health.json()["connected"])
+        self.assertEqual(self.host.call_count, 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

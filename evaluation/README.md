@@ -90,7 +90,8 @@ Compose 会启动真实 Redis 和 Chroma；未运行 Docker 或依赖不可达�
 ## 文件
 
 - `run.py`：读取官方任务、用户对话循环、官方评分与结果汇总。
-- `retail.py`：调用官方 Retail 环境，使用已有 MCP 服务传递原始工具参数与结果。
+- `retail.py`：把官方 Retail 环境包装成独立的标准 MCP Server（SDK 底层 API），原样传递工具参数与结果；官方 READ/WRITE 标注转成 `readOnlyHint`。
+- `runtime.py`：评测用的 MCP host 与权限：查询工具给只读子 Agent，写工具只给前台并强制审核。
 - `runtime.py`：装配真实 EchoMind HTTP 工作流及隔离存储。
 - `chroma.py`：创建服务端独立数据库。
 - `meter.py`：记录 EchoMind 各组件的模型调用与 usage。

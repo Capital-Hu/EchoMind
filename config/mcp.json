@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "knowledge": {
+      "command": "${PYTHON}",
+      "args": ["-m", "mcp_servers.knowledge"],
+      "env": {
+        "ANTHROPIC_API_KEY": "${ANTHROPIC_API_KEY}",
+        "ANTHROPIC_MODEL": "${ANTHROPIC_MODEL}",
+        "ANTHROPIC_BASE_URL": "${ANTHROPIC_BASE_URL:-}",
+        "CLAUDE_MAX_TOKENS": "${CLAUDE_MAX_TOKENS:-4096}",
+        "CHROMA_HOST": "${CHROMA_HOST:-}",
+        "CHROMA_PORT": "${CHROMA_PORT:-}",
+        "LOG_LEVEL": "${LOG_LEVEL:-INFO}"
+      }
+    },
+    "business": {
+      "command": "${PYTHON}",
+      "args": ["-m", "mcp_servers.business"],
+      "env": {
+        "BUSINESS_DB_PATH": "${BUSINESS_DB_PATH:-}"
+      }
+    }
+  }
+}

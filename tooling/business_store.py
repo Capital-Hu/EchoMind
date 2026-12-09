@@ -1,9 +1,12 @@
-"""由 MCP Server 持有的业务 SQLite；固定业务操作、事务、归属校验和提交去重。"""
+"""由业务 MCP Server 持有的业务 SQLite；固定业务操作、事务、归属校验和提交去重。
+
+参数格式由 MCP Server 按工具 Schema 校验；这里只处理业务规则。用户是否确认由 host 的 hook 负责，
+这里看不到对话内容。
+"""
 import asyncio
 import hashlib
 import json
 import os
-import re
 import sqlite3
 import uuid
 from contextlib import closing, contextmanager
@@ -24,13 +27,9 @@ def money(cents):
     return f"{cents // 100}.{cents % 100:02d}"
 
 
-def normalize_display(text):
-    return re.sub(r"[\s*`]+", "", text)
-
-
 class BusinessStore:
     def __init__(self, path=None):
-        self.path = Path(path or os.getenv("BUSINESS_DB_PATH", str(ROOT / "data/business/business.sqlite3"))).expanduser().resolve()
+        self.path = Path(path or os.getenv("BUSINESS_DB_PATH") or ROOT / "data/business/business.sqlite3").expanduser().resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as connection:
             connection.execute("PRAGMA journal_mode=WAL")
@@ -60,7 +59,7 @@ class BusinessStore:
         with self._transaction() as db:
             meta = dict(db.execute("SELECT key,value FROM business_meta").fetchall())
             if meta:
-                if meta.get("schema_version") != "1":
+                if meta.get("schema_version") != "2":
                     raise RuntimeError("业务库版本与当前代码不一致")
                 return
             if db.execute("SELECT COUNT(*) FROM customers").fetchone()[0]:
@@ -81,7 +80,7 @@ class BusinessStore:
                 for item in order["items"]:
                     db.execute("INSERT INTO order_items VALUES(?,?,?,?,?,0)", (
                         item["item_id"], order["order_id"], item["product_id"], item["quantity"], item["unit_paid_cents"]))
-            values = {"schema_version": "1", "seed_version": seed["version"], "source": seed["source"],
+            values = {"schema_version": "2", "seed_version": seed["version"], "source": seed["source"],
                       "seed_sha256": hashlib.sha256(raw).hexdigest(), "seeded_at": timestamp.isoformat()}
             db.executemany("INSERT INTO business_meta VALUES(?,?)", values.items())
 
@@ -89,8 +88,6 @@ class BusinessStore:
         return await asyncio.to_thread(self._call, name, arguments, context)
 
     def _call(self, name, arguments, context):
-        from tooling.mcp_protocol import CATALOG, validate_arguments
-        validate_arguments(CATALOG[name].schema, arguments)
         handlers = {"customer_lookup": self._customer_lookup, "order_list": self._order_list,
                     "order_get": self._order_get, "product_get": self._product_get,
                     "return_prepare": self._return_prepare, "return_submit": self._return_submit,
@@ -107,7 +104,7 @@ class BusinessStore:
                 (tool_name,user_id,conv_id,request_id,call_id,server_pid,operation,rows_changed,created_at)
                 VALUES(?,?,?,?,?,?,?,?,?)""", (name, context["user_id"], context["conv_id"], context["request_id"],
                 context["call_id"], os.getpid(), operation, changed, now().isoformat()))
-            data["database"] = {"path": str(self.path), "operation_id": cursor.lastrowid,
+            data["database"] = {"path": str(self.path), "operation_id": cursor.lastrowid, "call_id": context["call_id"],
                                 "operation": operation, "rows_changed": changed, "server_pid": os.getpid()}
             return data
 
@@ -198,8 +195,7 @@ class BusinessStore:
     @staticmethod
     def _return_result(db, row, replayed=False):
         events = [dict(event) for event in db.execute("SELECT * FROM return_events WHERE return_id=? ORDER BY event_id", (row["return_id"],))]
-        public = {key: value for key, value in dict(row).items() if key != "confirmation_message"}
-        return {"return": public, "events": events, "replayed": replayed,
+        return {"return": dict(row), "events": events, "replayed": replayed,
                 "message": "退货申请已写入业务库，等待后续退货审核和收货；未发起支付退款"}
 
     def _return_submit(self, db, args, context):
@@ -214,23 +210,15 @@ class BusinessStore:
             raise ValueError("退货准备已失效，请重新准备并确认")
         if prep["prepared_request_id"] == context["request_id"]:
             raise ValueError("不能在准备明细的同一轮提交，请展示明细并等待用户下一轮确认")
-        if normalize_display(prep["display_text"]) not in normalize_display(context.get("previous_reply", "")):
-            raise ValueError("上一轮未完整展示这份退货明细，请原样展示 display_text 后再等待用户确认")
-        message = context.get("user_message", "").strip().rstrip("。.!！")
-        generic = message in {"确认", "确认提交", "确认退货", "同意提交", "确认，提交", "是的，确认提交"}
-        pending = db.execute("""SELECT COUNT(*) FROM return_preparations WHERE user_id=? AND conv_id=?
-            AND status='prepared' AND expires_at>?""", (context["user_id"], context["conv_id"], now().isoformat())).fetchone()[0]
-        if message != prep["confirmation_text"] and not (generic and pending == 1):
-            raise ValueError("当前用户原话没有明确确认这份退货，请用户回复 confirmation_text；模型不能代为确认")
         _, item = self._eligible_item(db, dict(prep), context)
         if item["unit_paid_cents"] != prep["unit_paid_cents"]:
             raise ValueError("订单实付金额已变化，请重新准备明细并确认")
         return_id = "RET-" + uuid.uuid4().hex[:12].upper()
         timestamp = now().isoformat()
-        db.execute("INSERT INTO returns VALUES(?,?,?,?,?,?,?,?,?,?,'submitted','not_issued',?,?,?)", (
+        db.execute("INSERT INTO returns VALUES(?,?,?,?,?,?,?,?,?,?,'submitted','not_issued',?,?)", (
             return_id, prep["preparation_id"], context["user_id"], context["conv_id"], prep["order_id"],
             prep["item_id"], prep["quantity"], prep["refund_amount_cents"], prep["reason"], prep["reason_code"],
-            context["request_id"], context["user_message"], timestamp))
+            context["request_id"], timestamp))
         db.execute("UPDATE order_items SET returned_quantity=returned_quantity+? WHERE item_id=?", (prep["quantity"], prep["item_id"]))
         db.execute("UPDATE orders SET return_status='requested',updated_at=? WHERE order_id=?", (timestamp, prep["order_id"]))
         db.execute("UPDATE return_preparations SET status='submitted' WHERE preparation_id=?", (prep["preparation_id"],))

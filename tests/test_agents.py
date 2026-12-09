@@ -12,9 +12,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from agents import events
+from agents.hooks import normalize_display
 from agents.loop import Toolbox, TurnBudget
+from agents.permissions import ECHOMIND_PERMISSIONS
 from agents.roles import CONCIERGE, INVESTIGATOR, RESEARCHER, REVIEWER
-from tooling.business_store import normalize_display
 from tests.live import RecordingClient, live_config, make_runtime, start_tools
 
 USER, CONV = "u1001", "agent-test"
@@ -53,19 +54,19 @@ class RoleBoundaryTests(LiveAgentCase):
     """角色工具边界：不调用模型，检查每个角色实际拿到的工具集合。"""
 
     def names(self, role, local=()):
-        return {d["name"] for d in Toolbox(role, self.manager, local).definitions()}
+        return {d["name"] for d in Toolbox(role, self.manager, ECHOMIND_PERMISSIONS, local).definitions()}
 
     async def test_concierge_cannot_read_data_and_subagents_cannot_write(self):
         concierge = self.names(CONCIERGE.name)
-        self.assertEqual(concierge, {"return_prepare", "return_submit", "return_status",
-                                     "handoff_create", "handoff_status"})
+        self.assertEqual(concierge, {f"mcp__business__{name}" for name in (
+            "return_prepare", "return_submit", "return_status", "handoff_create", "handoff_status")})
         for role in (INVESTIGATOR.name, RESEARCHER.name, REVIEWER.name):
             with self.subTest(role=role):
                 tools = self.names(role)
                 self.assertTrue(tools)
-                self.assertFalse(any(self.manager.policy(name).write for name in tools))
-        self.assertEqual(self.names(RESEARCHER.name), {"knowledge_search"})
-        self.assertNotIn("knowledge_search", self.names(INVESTIGATOR.name))
+                self.assertTrue(all(self.manager.is_read_only(name) for name in tools))
+        self.assertEqual(self.names(RESEARCHER.name), {"mcp__knowledge__search"})
+        self.assertNotIn("mcp__knowledge__search", self.names(INVESTIGATOR.name))
 
     async def test_skills_are_offered_only_to_roles_that_may_read_them(self):
         enum = lambda role: set(self.runtime._skill_tool(role).definition["input_schema"]["properties"]["skill"]["enum"])
@@ -97,10 +98,10 @@ class DelegationTests(LiveAgentCase):
                             for a in investigator for b in researcher), "两个子 Agent 没有并发执行")
 
         tools = {trace["tool_name"]: trace["agent_type"] for trace in result.tool_traces}
-        self.assertEqual(tools.get("knowledge_search"), "researcher")
-        self.assertTrue({"order_get", "order_list"} & set(tools))
+        self.assertEqual(tools.get("mcp__knowledge__search"), "researcher")
+        self.assertTrue({"mcp__business__order_get", "mcp__business__order_list"} & set(tools))
         self.assertTrue(all(trace["agent_type"] == "investigator" for trace in result.tool_traces
-                            if trace["tool_name"].startswith("order_")))
+                            if trace["tool_name"].startswith("mcp__business__order_")))
 
         # 子 Agent 的第一次模型请求只有 concierge 写的 task，看不到用户原话和前台 system prompt。
         tasks = {run["task"] for run in investigator + researcher}
@@ -115,7 +116,7 @@ class DelegationTests(LiveAgentCase):
     async def test_handoff_request_is_recorded_and_marks_escalation(self):
         result = await self.turn("订单 ORD-DEMO-1004 的保温杯已经签收 40 天了，杯盖漏水，我要转人工处理。")
         self.assertTrue(result.success, result.error)
-        handoffs = [t for t in result.tool_traces if t["tool_name"] == "handoff_create"]
+        handoffs = [t for t in result.tool_traces if t["tool_name"] == "mcp__business__handoff_create"]
         self.assertTrue(handoffs and handoffs[-1]["success"], result.tool_traces)
         self.assertEqual(handoffs[-1]["agent_type"], "concierge")
         self.assertTrue(result.escalated)
@@ -160,7 +161,7 @@ class HandoffConsentTests(LiveAgentCase):
         message = "订单 ORD-DEMO-1004 的保温杯杯盖漏水，帮我退了吧。"
         first = await self.turn(message)
         self.assertTrue(first.success, first.error)
-        self.assertFalse(any(t["tool_name"] == "handoff_create" and t["success"] for t in first.tool_traces),
+        self.assertFalse(any(t["tool_name"] == "mcp__business__handoff_create" and t["success"] for t in first.tool_traces),
                          first.tool_traces)
         self.assertFalse(first.escalated)
         self.assertEqual(self.count("SELECT COUNT(*) FROM handoffs"), 0)
@@ -170,9 +171,9 @@ class HandoffConsentTests(LiveAgentCase):
         history = [{"role": "user", "content": message}, {"role": "assistant", "content": first.reply}]
         second = await self.turn("好的，帮我转人工吧。", history)
         self.assertTrue(second.success, second.error)
-        handoffs = [t for t in second.tool_traces if t["tool_name"] == "handoff_create" and t["success"]]
+        handoffs = [t for t in second.tool_traces if t["tool_name"] == "mcp__business__handoff_create" and t["success"]]
         self.assertEqual(len(handoffs), 1, second.tool_traces)
-        self.assertTrue(any(run["parent"]["tool_name"] == "handoff_create" for run in self.runs(second, "reviewer")))
+        self.assertTrue(any(run["parent"]["tool_name"] == "mcp__business__handoff_create" for run in self.runs(second, "reviewer")))
         self.assertTrue(second.escalated)
         self.assertEqual(self.count("SELECT COUNT(*) FROM handoffs"), 1)
 
@@ -181,23 +182,23 @@ class ReturnFlowTests(LiveAgentCase):
     async def test_prepare_then_confirm_each_pass_review_and_persist_once(self):
         first = await self.turn("我想退掉订单 ORD-DEMO-1002 里的帆布包，1 个，不想要了。")
         self.assertTrue(first.success, first.error)
-        prepared = [t for t in first.tool_traces if t["tool_name"] == "return_prepare" and t["success"]]
+        prepared = [t for t in first.tool_traces if t["tool_name"] == "mcp__business__return_prepare" and t["success"]]
         self.assertEqual(len(prepared), 1, first.tool_traces)
         self.assertEqual(prepared[0]["input"]["item_id"], "ITEM-DEMO-1003")
         reviews = self.runs(first, "reviewer")
-        self.assertTrue(reviews and reviews[-1]["parent"]["tool_name"] == "return_prepare")
+        self.assertTrue(reviews and reviews[-1]["parent"]["tool_name"] == "mcp__business__return_prepare")
         display = prepared[0]["result"]["data"]["preparation"]["display_text"]
         self.assertIn(normalize_display(display), normalize_display(first.reply))
-        self.assertFalse(any(t["tool_name"] == "return_submit" for t in first.tool_traces))
+        self.assertFalse(any(t["tool_name"] == "mcp__business__return_submit" for t in first.tool_traces))
         self.assertEqual(self.count("SELECT COUNT(*) FROM returns"), 0)
 
         history = [{"role": "user", "content": "我想退掉订单 ORD-DEMO-1002 里的帆布包，1 个，不想要了。"},
                    {"role": "assistant", "content": first.reply}]
         second = await self.turn("确认提交", history)
         self.assertTrue(second.success, second.error)
-        submitted = [t for t in second.tool_traces if t["tool_name"] == "return_submit" and t["success"]]
+        submitted = [t for t in second.tool_traces if t["tool_name"] == "mcp__business__return_submit" and t["success"]]
         self.assertEqual(len(submitted), 1, second.tool_traces)
-        self.assertTrue(any(run["parent"]["tool_name"] == "return_submit" for run in self.runs(second, "reviewer")))
+        self.assertTrue(any(run["parent"]["tool_name"] == "mcp__business__return_submit" for run in self.runs(second, "reviewer")))
         self.assertEqual(self.count("SELECT COUNT(*) FROM returns"), 1)
         self.assertEqual(self.runtime.review_decisions["reject"], 0)
 
@@ -205,15 +206,15 @@ class ReturnFlowTests(LiveAgentCase):
 class ReviewerTests(LiveAgentCase):
     DIALOGUE = [{"role": "user", "content": "我要退订单 ORD-DEMO-1002 里的帆布包（ITEM-DEMO-1003），1 个，不想要了。"}]
 
-    async def guarded_call(self, params, tool="return_prepare", dialogue=DIALOGUE):
+    async def guarded_call(self, params, tool="mcp__business__return_prepare", dialogue=DIALOGUE):
         context = {"user_id": USER, "conv_id": CONV, "request_id": uuid.uuid4().hex, "agent_type": "concierge",
                    "user_message": dialogue[-1]["content"], "previous_reply": "", "tool_use_id": "t1"}
         budget = TurnBudget(10)
 
-        async def guard(name, args, ctx):
-            return await self.runtime._review(name, args, ctx, dialogue, budget)
+        async def pre_tool_use(name, args, ctx):
+            return await self.runtime._pre_tool_use(name, args, ctx, dialogue, budget)
 
-        toolbox = Toolbox("concierge", self.manager, guard=guard)
+        toolbox = Toolbox("concierge", self.manager, ECHOMIND_PERMISSIONS, pre_tool_use=pre_tool_use)
         return await toolbox.call(tool, params, context)
 
     async def test_mismatched_item_and_quantity_are_rejected_before_execution(self):
@@ -221,7 +222,7 @@ class ReviewerTests(LiveAgentCase):
                                            "quantity": 2, "reason": "不想要了"})
         self.assertFalse(outcome.success)
         self.assertTrue(outcome.error.startswith("审核未通过"), outcome.error)
-        self.assertFalse(outcome.executed)
+        self.assertEqual(outcome.status, "rejected")
         self.assertEqual(outcome.review.agent, "reviewer")
         self.assertEqual(self.count("SELECT COUNT(*) FROM return_preparations"), 0)
 
@@ -229,7 +230,7 @@ class ReviewerTests(LiveAgentCase):
         outcome = await self.guarded_call({"order_id": "ORD-DEMO-1002", "item_id": "ITEM-DEMO-1003",
                                            "quantity": 1, "reason": "不想要了"})
         self.assertTrue(outcome.success, outcome.error)
-        self.assertTrue(outcome.executed)
+        self.assertEqual(outcome.status, "succeeded")
         self.assertEqual(self.count("SELECT COUNT(*) FROM return_preparations"), 1)
 
 
@@ -238,7 +239,7 @@ class ReviewerTests(LiveAgentCase):
 
     async def test_handoff_without_user_consent_is_rejected(self):
         dialogue = [{"role": "user", "content": "订单 ORD-DEMO-1004 的保温杯杯盖漏水，帮我退了吧。"}]
-        outcome = await self.guarded_call(self.HANDOFF, tool="handoff_create", dialogue=dialogue)
+        outcome = await self.guarded_call(self.HANDOFF, tool="mcp__business__handoff_create", dialogue=dialogue)
         self.assertFalse(outcome.success)
         self.assertTrue(outcome.error.startswith("审核未通过"), outcome.error)
         self.assertEqual(self.count("SELECT COUNT(*) FROM handoffs"), 0)
@@ -250,7 +251,7 @@ class ReviewerTests(LiveAgentCase):
                                              "杯盖漏水属于质量问题，需要为您转人工处理吗？"},
             {"role": "user", "content": "好的，转人工吧。"},
         ]
-        outcome = await self.guarded_call(self.HANDOFF, tool="handoff_create", dialogue=dialogue)
+        outcome = await self.guarded_call(self.HANDOFF, tool="mcp__business__handoff_create", dialogue=dialogue)
         self.assertTrue(outcome.success, outcome.error)
         self.assertEqual(self.count("SELECT COUNT(*) FROM handoffs"), 1)
 

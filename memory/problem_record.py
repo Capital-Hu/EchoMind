@@ -178,7 +178,7 @@ class ProblemRecordManager:
         updated["last_agents"] = list(dict.fromkeys(agents))
         evidence = {item["call_id"]: item for item in updated.get("verified_facts", [])}
         for trace in tool_traces:
-            item = self._tool_fact(trace, user_id, conv_id, request_id, updated["turn_count"])
+            item = self._tool_fact(trace, request_id, updated["turn_count"])
             if item:
                 evidence[item["call_id"]] = item
         updated["verified_facts"] = sorted(evidence.values(), key=lambda item: item["observed_at"])[-MAX_ITEMS:]
@@ -196,33 +196,25 @@ class ProblemRecordManager:
             return RecordResult(record=record, error="最新客服回复未写入问题记录，已有记录已保留")
 
     @staticmethod
-    def _tool_fact(trace, user_id, conv_id, request_id, turn):
-        """只接受后端真实调用的成功回执；不从客服文字或模型生成的记录中提取。"""
-        receipt, result = trace.get("receipt", {}), trace.get("result", {})
+    def _tool_fact(trace, request_id, turn):
+        """只接受本轮 host 实际发给 MCP server 并成功返回的调用；不从客服文字、缓存或模型生成的记录中提取。"""
+        result = trace.get("result", {})
         if not (
             trace.get("success") is True and result.get("success") is True
             and not trace.get("error") and not result.get("error")
-            and trace.get("execution_status") == "succeeded"
-            and trace.get("executed") and not trace.get("cached")
-            and trace.get("transport") == receipt.get("transport") == "stdio"
-            and receipt.get("user_id") == user_id and receipt.get("conv_id") == conv_id
-            and receipt.get("tool_name") == trace.get("tool_name")
-            and receipt.get("tool_use_id") == trace.get("tool_use_id")
-            and receipt.get("agent_type") == trace.get("agent_type")
-            and receipt.get("call_id") and receipt.get("server_pid") and receipt.get("completed_at")
-            and (not request_id or receipt.get("request_id") == request_id)
+            and trace.get("source") == "mcp" and trace.get("status") == "succeeded"
+            and trace.get("server") and trace.get("call_id") and trace.get("completed_at")
             and result.get("data") not in (None, [], {})
         ):
             return None
         data = json.dumps(result["data"], ensure_ascii=False, allow_nan=False)
         truncated = len(data.encode("utf-8")) > MAX_TOOL_DATA_BYTES
         item = {
-            "source": "mcp_tool", "tool_name": trace["tool_name"],
-            "tool_use_id": trace["tool_use_id"], "call_id": receipt["call_id"],
-            "request_id": receipt["request_id"], "agent_type": trace["agent_type"],
-            "observed_at": receipt["completed_at"], "turn": turn,
-            "arguments": copy.deepcopy(trace["input"]), "receipt": copy.deepcopy(receipt),
-            "cached": bool(trace.get("cached")), "data_truncated": truncated,
+            "source": "mcp_tool", "server": trace["server"], "tool_name": trace["tool_name"],
+            "tool_use_id": trace["tool_use_id"], "call_id": trace["call_id"],
+            "request_id": request_id or "", "agent_type": trace["agent_type"],
+            "observed_at": trace["completed_at"], "turn": turn,
+            "arguments": copy.deepcopy(trace["input"]), "data_truncated": truncated,
         }
         if truncated:
             item["data_excerpt"] = data.encode("utf-8")[:MAX_TOOL_DATA_BYTES].decode("utf-8", errors="ignore")

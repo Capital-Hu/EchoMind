@@ -11,11 +11,11 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from tooling.knowledge_service import KnowledgeService
-from tooling.mcp_client import ToolMCPClient
-from tooling.tool_manager import MCPToolManager
-from tests.fixture_mcp_server import TestKnowledge
+from tests.fixture_knowledge_server import TestKnowledge
+from tests.servers import fixture_knowledge_server, start_manager
 
-CONTEXT = {"user_id": "test-user", "conv_id": "search-chat", "request_id": "search-test", "agent_type": "researcher"}
+IDENTITY = {"user_id": "test-user", "conv_id": "search-chat", "request_id": "search-test"}
+SEARCH = "mcp__knowledge__search"
 
 
 def text_response(text):
@@ -52,11 +52,9 @@ class KnowledgeIndexTests(unittest.TestCase):
 class EnhancedSearchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.manager = MCPToolManager(ToolMCPClient(
-            log_dir=self.temp.name, server_args=["-m", "tests.fixture_mcp_server"],
-            server_env={"FIXTURE_REWRITES": '["query-b", "query-c"]', "FIXTURE_RANK": '[2, 0, 1]'}))
-        await self.manager.start()
-        self.client = self.manager.mcp_client
+        self.manager = await start_manager(Path(self.temp.name), fixture_knowledge_server(
+            Path(self.temp.name), FIXTURE_REWRITES='["query-b", "query-c"]', FIXTURE_RANK='[2, 0, 1]'))
+        self.host = self.manager.host
         self.model = AsyncMock(side_effect=[text_response('["query-b", "query-c"]'), text_response('[2, 0, 1]')])
         self.service = KnowledgeService({"api_key": "test", "model": "test"},
             client=SimpleNamespace(messages=SimpleNamespace(create=self.model), close=AsyncMock()), knowledge=TestKnowledge())
@@ -73,33 +71,29 @@ class EnhancedSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_agent_and_demo_search_both_run_entirely_in_same_mcp_server(self):
         import api.main as api
         with patch.object(self.service, "search_with_rewrite", side_effect=AssertionError("Agent 工具不能使用主进程检索实例")):
-            chat = await self.manager.call("knowledge_search", {"query": "query-a", "top_k": 1},
-                                           {**CONTEXT, "request_id": "chat-search", "tool_use_id": "t1"})
+            chat = await self.manager.call(SEARCH, {"query": "query-a", "top_k": 1}, {**IDENTITY, "request_id": "chat-search"})
         self.model.assert_not_awaited()
-        before = self.client.call_count
         with patch.object(api, "_tool_manager", self.manager), \
              patch("tooling.knowledge_service.KnowledgeService", side_effect=AssertionError("演示不能在主进程创建检索实例")):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
                 manual = await client.post("/search", params={"query": "query-a", "top_k": 1})
-        self.assertEqual(self.client.call_count, before + 1)
         self.assertTrue(chat.success)
-        trace = {"receipt": chat.receipt, "retrievals": chat.retrievals, "data": chat.data}
-        self.assertTrue(chat.reranked)
+        search = chat.meta["echomind/search"]
+        self.assertTrue(search["reranked"])
         self.assertEqual(manual.status_code, 200, manual.text)
-        self.assertTrue(manual.json()["reranked"])
-        self.assertEqual(manual.json()["execution_pid"], self.client.server_pid)
-        self.assertNotEqual(manual.json()["execution_pid"], os.getpid())
-        self.assertEqual(manual.json()["receipt"]["server_pid"], trace["receipt"]["server_pid"])
-        self.assertNotEqual(manual.json()["receipt"]["call_id"], trace["receipt"]["call_id"])
-        self.assertEqual(trace["data"], manual.json()["results"])
-        self.assertEqual(manual.json()["results"][0]["content"], "query-c")
-        self.assertEqual([(r["channel"], r["query"]) for r in trace["retrievals"]],
+        body = manual.json()
+        self.assertTrue(body["reranked"])
+        self.assertEqual((body["server"], chat.server), ("knowledge", "knowledge"))
+        self.assertNotEqual(body["call_id"], chat.call_id)
+        self.assertEqual(chat.data["results"], body["results"])
+        self.assertEqual(body["results"][0]["content"], "query-c")
+        self.assertEqual([(r["channel"], r["query"]) for r in search["retrievals"]],
                          [("vector", "query-a"), ("vector", "query-b"), ("vector", "query-c"), ("bm25", "query-a")])
-        self.assertTrue(all(r["execution_pid"] == trace["receipt"]["server_pid"] != os.getpid() for r in trace["retrievals"]))
-        self.assertTrue(all(r["execution_pid"] == self.client.server_pid for r in manual.json()["retrievals"]))
-        self.assertEqual(self.client.call_count, 2)
+        pids = {r["execution_pid"] for r in search["retrievals"] + body["retrievals"]} | {r["pid"] for r in self.model_events()}
+        self.assertEqual(len(pids), 1)
+        self.assertNotIn(os.getpid(), pids)
+        self.assertEqual(self.host.call_count, 2)
         self.assertEqual([r["stage"] for r in self.model_events()], ["rewrite", "rerank", "rewrite", "rerank"])
-        self.assertTrue(all(r["pid"] == self.client.server_pid for r in self.model_events()))
         self.model.assert_not_awaited()
 
     async def test_demo_rejects_invalid_arguments_before_mcp_dispatch(self):
@@ -111,7 +105,7 @@ class EnhancedSearchTests(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(params=params):
                         response = await client.post("/search", params=params)
                         self.assertEqual(response.status_code, 422, response.text)
-        self.assertEqual(self.client.call_count, 0)
+        self.assertEqual(self.host.call_count, 0)
         self.assertEqual(self.model_events(), [])
 
     async def test_demo_reports_mcp_search_failure(self):
@@ -121,7 +115,7 @@ class EnhancedSearchTests(unittest.IsolatedAsyncioTestCase):
                 response = await client.post("/search", params={"query": "__error__"})
         self.assertEqual(response.status_code, 503, response.text)
         self.assertIn("部分知识检索失败", response.json()["detail"])
-        self.assertEqual(self.client.call_count, 1)
+        self.assertEqual(self.host.call_count, 1)
         self.model.assert_not_awaited()
 
     async def test_demo_reports_uninitialized_tool_service(self):
@@ -130,70 +124,69 @@ class EnhancedSearchTests(unittest.IsolatedAsyncioTestCase):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
                 response = await client.post("/search", params={"query": "query-a"})
         self.assertEqual(response.status_code, 503, response.text)
-        self.assertEqual(self.client.call_count, 0)
+        self.assertEqual(self.host.call_count, 0)
 
     async def test_direct_mcp_call_contains_rewrite_retrieval_and_rerank(self):
-        result = await self.client.call("knowledge_search", {"query": "query-a", "top_k": 1}, CONTEXT)
-        self.assertTrue(result["success"])
-        self.assertTrue(result["reranked"])
-        self.assertEqual(result["data"][0]["content"], "query-c")
-        self.assertEqual(len(result["retrievals"]), 4)
-        self.assertEqual(self.client.call_count, 1)
+        response = await self.host.call(SEARCH, {"query": "query-a", "top_k": 1}, identity=IDENTITY, timeout=10)
+        self.assertFalse(response.isError)
+        self.assertEqual(response.structuredContent["results"][0]["content"], "query-c")
+        self.assertTrue(response.meta["echomind/search"]["reranked"])
+        self.assertEqual(len(response.meta["echomind/search"]["retrievals"]), 4)
+        # 诊断信息只在 _meta 中，模型读到的 content 里没有。
+        self.assertNotIn("retrievals", response.content[0].text)
+        self.assertEqual(self.host.call_count, 1)
         self.model.assert_not_awaited()
 
     async def test_cache_reuses_complete_server_result_without_new_mcp_or_model_calls(self):
-        first = await self.manager.call("knowledge_search", {"query": "query-a", "top_k": 1}, {**CONTEXT, "tool_use_id": "first"})
-        again = await self.manager.call("knowledge_search", {"query": "query-a", "top_k": 1}, {**CONTEXT, "tool_use_id": "again"})
-        self.assertTrue(again.cached)
-        self.assertFalse(again.executed)
-        self.assertTrue(again.reranked)
-        self.assertEqual(first.data, again.data)
-        self.assertEqual(first.retrievals, again.retrievals)
+        first = await self.manager.call(SEARCH, {"query": "query-a", "top_k": 1}, IDENTITY)
+        again = await self.manager.call(SEARCH, {"query": "query-a", "top_k": 1}, {**IDENTITY, "request_id": "again"})
+        self.assertEqual(again.status, "cached")
+        self.assertEqual((first.data, first.meta), (again.data, again.meta))
         self.assertEqual(len(self.model_events()), 2)
-        self.assertEqual(self.client.call_count, 1)
+        self.assertEqual(self.host.call_count, 1)
         self.model.assert_not_awaited()
 
     async def test_upload_invalidates_cache_even_when_an_old_search_is_in_flight(self):
         params = {"query": "ERR_AUTH_401", "top_k": 5}
-        await self.manager.call("knowledge_search", params, CONTEXT)
+        await self.manager.call(SEARCH, params, IDENTITY)
         old_ready = asyncio.Event()
         release_old = asyncio.Event()
-        mcp_call = self.client.call
+        host_call = self.host.call
 
-        async def hold_old_search(name, args, context):
-            result = await mcp_call(name, args, context)
-            if context.get("tool_use_id") == "old-search":
+        async def hold_old_search(name, args, *, identity, timeout):
+            result = await host_call(name, args, identity=identity, timeout=timeout)
+            if identity["request_id"] == "old-search":
                 old_ready.set()
                 await release_old.wait()
             return result
 
-        with patch.object(self.client, "call", side_effect=hold_old_search):
+        with patch.object(self.host, "call", side_effect=hold_old_search):
             old_task = asyncio.create_task(self.manager.call(
-                "knowledge_search", params, {**CONTEXT, "tool_use_id": "old-search"}, use_cache=False))
+                SEARCH, params, {**IDENTITY, "request_id": "old-search"}, use_cache=False))
             try:
                 await asyncio.wait_for(old_ready.wait(), timeout=5)
-                added = await self.manager.call("knowledge_add", {"documents": [
+                added = await self.manager.call("mcp__knowledge__add_documents", {"documents": [
                     {"title": "认证排障", "content": "ERR_AUTH_401 表示凭据失效。"},
-                ]}, {**CONTEXT, "agent_type": "admin"})
+                ]}, IDENTITY)
                 self.assertTrue(added.success, added.error)
-                fresh = await self.manager.call("knowledge_search", params, CONTEXT)
+                fresh = await self.manager.call(SEARCH, params, IDENTITY)
                 self.assertTrue(fresh.success, fresh.error)
-                self.assertFalse(fresh.cached)
-                self.assertEqual(fresh.data[0]["chunk_id"], "uploaded:0")
+                self.assertEqual(fresh.status, "succeeded")
+                self.assertEqual(fresh.data["results"][0]["chunk_id"], "uploaded:0")
             finally:
                 release_old.set()
                 old = await old_task
 
-        self.assertNotIn("uploaded:0", [row["chunk_id"] for row in old.data])
-        cached = await self.manager.call("knowledge_search", params, CONTEXT)
-        self.assertTrue(cached.cached)
+        self.assertNotIn("uploaded:0", [row["chunk_id"] for row in old.data["results"]])
+        cached = await self.manager.call(SEARCH, params, IDENTITY)
+        self.assertEqual(cached.status, "cached")
         self.assertEqual(cached.data, fresh.data)
 
     async def test_original_params_are_checked_before_dispatch(self):
-        result = await self.manager.call("knowledge_search", {"query": "x", "top_k": 0}, CONTEXT)
+        result = await self.manager.call(SEARCH, {"query": "x", "top_k": 0}, IDENTITY)
         self.assertFalse(result.success)
         self.assertEqual(self.model_events(), [])
-        self.assertEqual(self.client.call_count, 0)
+        self.assertEqual(self.host.call_count, 0)
 
     async def test_one_failed_subquery_is_not_reported_as_completed_search(self):
         self.model.side_effect = [text_response('["__error__"]')]

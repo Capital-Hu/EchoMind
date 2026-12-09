@@ -24,7 +24,6 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Response, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from jsonschema import ValidationError
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
@@ -32,7 +31,6 @@ from sse_starlette.sse import EventSourceResponse
 from agents import events
 from core.llm_utils import get_max_tokens
 from agents.chat_workflow import ChatWorkflow, WorkflowConflict, WorkflowExecutionError
-from tooling.mcp_protocol import CATALOG, validate_arguments
 from api.evaluation import router as evaluation_router
 
 load_dotenv()
@@ -75,25 +73,35 @@ def _anthropic_cfg() -> Dict[str, Any]:
     return cfg
 
 
-def _tool_context(scope, source):
-    return {"user_id": "system", "conv_id": source, "request_id": uuid.uuid4().hex, "agent_type": scope}
+def _admin_identity(source):
+    """管理接口直接调用 MCP 工具时使用的身份；这些工具不在任何 Agent 的权限里。"""
+    return {"user_id": "system", "conv_id": source, "request_id": uuid.uuid4().hex}
+
+
+def _mcp_servers(cfg):
+    from tooling.mcp_host import load_config
+
+    path = os.getenv("ECHOMIND_MCP_CONFIG") or str(pathlib.Path(_ROOT) / "config" / "mcp.json")
+    return load_config(path, {**os.environ, "PYTHON": sys.executable, "ANTHROPIC_API_KEY": cfg["api_key"],
+                              "ANTHROPIC_MODEL": cfg["model"], "ANTHROPIC_BASE_URL": cfg.get("base_url", "")})
 
 
 async def _create_tool_manager(cfg):
-    from tooling.mcp_client import ToolMCPClient
-    from tooling.tool_manager import MCPToolManager
+    from tooling.mcp_host import MCPHost
+    from tooling.tool_manager import ToolManager
 
-    manager = MCPToolManager(ToolMCPClient(llm_config=cfg))
+    manager = ToolManager(MCPHost(_mcp_servers(cfg)))
     try:
         await manager.start()
-        stats = await manager.call("knowledge_stats", {}, _tool_context("admin", "startup"), use_cache=False)
+        stats = await manager.call("mcp__knowledge__stats", {}, _admin_identity("startup"), use_cache=False)
         if not stats.success:
             raise RuntimeError(f"MCP 知识服务未就绪: {stats.error}")
-        business = await manager.call("business_stats", {}, _tool_context("admin", "startup"), use_cache=False)
+        business = await manager.call("mcp__business__stats", {}, _admin_identity("startup"), use_cache=False)
         if not business.success:
             raise RuntimeError(f"MCP 业务库未就绪: {business.error}")
         logger.info("MCP 业务库: %s，订单: %s", business.data["path"], business.data["counts"]["orders"])
-        logger.info("MCP stdio 已连接: %s，知识片段: %s", manager.mcp_client.status(), stats.data["total_chunks"])
+        logger.info("MCP 已连接: %s，知识片段: %s", ", ".join(manager.host.status()["servers"]),
+                    stats.data["total_chunks"])
         return manager
     except BaseException:
         await manager.close()
@@ -103,7 +111,7 @@ async def _create_tool_manager(cfg):
 async def _admin_tool_call(name, params):
     if _tool_manager is None:
         raise HTTPException(503, "工具服务未初始化")
-    result = await _tool_manager.call(name, params, _tool_context("admin", "knowledge-api"), use_cache=False)
+    result = await _tool_manager.call(name, params, _admin_identity("knowledge-api"), use_cache=False)
     if not result.success:
         raise HTTPException(503, result.error or "工具服务调用失败")
     return result.data
@@ -119,11 +127,14 @@ def _create_skills():
 
 def _create_runtime(cfg, tool_manager, skills):
     from anthropic import AsyncAnthropic
+    from agents.hooks import confirm_return_submit
+    from agents.permissions import ECHOMIND_PERMISSIONS
     from agents.roles import DEMO_POLICY
     from agents.runtime import AgentRuntime
 
     client = AsyncAnthropic(**{k: v for k, v in cfg.items() if k != "model"})
-    return AgentRuntime(client, cfg["model"], tool_manager, policy=DEMO_POLICY, skills=skills,
+    return AgentRuntime(client, cfg["model"], tool_manager, permissions=ECHOMIND_PERMISSIONS, policy=DEMO_POLICY,
+                        skills=skills, hooks=[confirm_return_submit(tool_manager)],
                         turn_llm_budget=int(os.getenv("ECHOMIND_TURN_LLM_BUDGET", "24")),
                         clock=lambda: datetime.now(timezone.utc))
 
@@ -233,7 +244,7 @@ class ChatResponse(BaseModel):
 async def health():
     if _runtime is None:
         raise HTTPException(503, "服务未就绪")
-    status = await _tool_manager.mcp_client.check_status()
+    status = await _tool_manager.host.check_status()
     if not status["connected"]:
         raise HTTPException(503, "MCP 工具服务不可用")
     return {"status": "ok", "agents": _runtime.get_stats(), "mcp": status}
@@ -273,7 +284,7 @@ _stream_turns: set = set()
 async def chat_stream(req: ChatRequest):
     """与 /chat 相同的一轮对话，以 SSE 推送过程事件。
 
-    事件：start、stage、agent_start、agent_end、tool_start、tool_end、review、
+    事件：start、stage、agent_start、agent_end、tool_start、tool_end、hook、review、
     delta（前台回复的文字增量）、reset（丢弃已显示的草稿），最后是 done（完整 ChatResponse）
     或 error（status + detail）。这一轮在独立任务里执行，客户端断开不会中断；
     用同一 client_request_id 重试会拿到已完成的结果。
@@ -369,25 +380,28 @@ async def prometheus_metrics():
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
+SEARCH_TOOL = "mcp__knowledge__search"
+
+
 @app.post("/search")
 async def search(query: str, top_k: int = 5):
     """
     演示混合检索：查询改写 → 向量与 BM25 召回 → RRF 融合 → 重排。
-    此接口主动调用 MCP knowledge_search；聊天里由模型选择同一工具。
+    此接口主动调用 MCP 工具 mcp__knowledge__search；聊天里由 researcher 选择同一工具。
     """
     if _tool_manager is None:
         raise HTTPException(503, "服务未就绪")
     params = {"query": query, "top_k": top_k}
     try:
-        validate_arguments(CATALOG["knowledge_search"].schema, params)
-    except (ValidationError, ValueError) as ex:
-        raise HTTPException(422, ex.message if isinstance(ex, ValidationError) else str(ex)) from ex
-    result = await _tool_manager.call("knowledge_search", params, _tool_context("admin", "search-api"), use_cache=False)
+        _tool_manager.validate(SEARCH_TOOL, params)
+    except ValueError as ex:
+        raise HTTPException(422, str(ex)) from ex
+    result = await _tool_manager.call(SEARCH_TOOL, params, _admin_identity("search-api"), use_cache=False)
     if not result.success:
         raise HTTPException(503, result.error or "知识检索失败")
-    return {"query": query, "results": result.data, "reranked": result.reranked,
-            "retrievals": result.retrievals, "execution_pid": result.receipt["server_pid"],
-            "receipt": result.receipt}
+    search = result.meta.get("echomind/search", {})
+    return {"query": query, "results": result.data["results"], "reranked": search.get("reranked", False),
+            "retrievals": search.get("retrievals", []), "server": result.server, "call_id": result.call_id}
 
 
 class DocInput(BaseModel):
@@ -418,7 +432,7 @@ async def add_knowledge(body: BatchDocInput):
     }
     ```
     """
-    data = await _admin_tool_call("knowledge_add", {"documents": [d.model_dump() for d in body.documents]})
+    data = await _admin_tool_call("mcp__knowledge__add_documents", {"documents": [d.model_dump() for d in body.documents]})
     return {"message": f"成功导入 {data['added_chunks']} 个文档片段", **data}
 
 
@@ -453,7 +467,7 @@ async def upload_knowledge(file: UploadFile = File(...)):
         title = filename.rsplit(".", 1)[0] if "." in filename else filename
         docs = [{"title": title, "content": text}]
 
-    data = await _admin_tool_call("knowledge_add", {"documents": docs})
+    data = await _admin_tool_call("mcp__knowledge__add_documents", {"documents": docs})
     return {
         "message": f"文件 {filename} 导入成功",
         **data,
@@ -463,20 +477,20 @@ async def upload_knowledge(file: UploadFile = File(...)):
 @app.get("/knowledge/stats", tags=["知识库"])
 async def knowledge_stats():
     """查看知识库统计信息（文档片段总数）。"""
-    return await _admin_tool_call("knowledge_stats", {})
+    return await _admin_tool_call("mcp__knowledge__stats", {})
 
 
 @app.get("/business/stats", tags=["业务库"])
 async def business_stats():
     """通过 MCP 查看业务 SQLite 路径、演示数据来源和表数量。"""
-    return await _admin_tool_call("business_stats", {})
+    return await _admin_tool_call("mcp__business__stats", {})
 
 
 @app.get("/mcp/status", tags=["MCP"])
 async def mcp_status():
     if _tool_manager is None:
         raise HTTPException(503, "工具服务未初始化")
-    return await _tool_manager.mcp_client.check_status()
+    return await _tool_manager.host.check_status()
 
 
 # ── 交互式 CLI ────────────────────────────────────────────────────────────────

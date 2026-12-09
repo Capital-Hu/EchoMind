@@ -35,8 +35,8 @@ EchoMind 是一个企业级智能客服系统，核心链路为：
   -> 问题处理记录员更新当前问题
   -> concierge 前台 Agent（真实多轮 messages）
        -> delegate：investigator 查订单/客户/商品、researcher 查知识库（同轮并发、上下文隔离、只读）
-       -> 写工具（准备/提交退货）执行前由 reviewer 审核，不通过则退回理由
-  -> MCP Server 按角色 scope 执行工具
+       -> 写工具执行前先过确定性 hook，再由 reviewer 审核，不通过则退回理由
+  -> MCP host 通过 tools/call 调用 knowledge、business 两个 MCP Server
   -> 写入 Redis，并异步更新 ChromaDB 用户画像
 ```
 
@@ -50,20 +50,23 @@ EchoMind/
 ├── api/evaluation.py              # /eval 页面与评测服务代理
 ├── api/evaluation.html            # τ 评测页面
 ├── agents/roles.py                # 四个角色（concierge/investigator/researcher/reviewer）的职责与提示词
-├── agents/loop.py                 # 单个 Agent 的 tool_use 循环、工具箱、审核门、共享预算
-├── agents/runtime.py              # 多 Agent 运行时：delegate 委派、并发子 Agent、reviewer 审核
+├── agents/loop.py                 # 单个 Agent 的 tool_use 循环、工具箱、共享预算
+├── agents/runtime.py              # 多 Agent 运行时：delegate 委派、并发子 Agent、PreToolUse（hook + reviewer）
+├── agents/permissions.py          # 每个角色可用的 MCP 工具、哪些工具执行前要审核
+├── agents/hooks.py                # PreToolUse hook：退货提交前的确定性确认检查
 ├── agents/chat_workflow.py        # LangGraph 节点、持久化与中断恢复
 ├── core/skill_loader.py           # Skills 目录加载与按角色可见
 ├── memory/conversation_memory.py  # Redis + ChromaDB 记忆管理
 ├── memory/problem_record.py       # 按问题保存用户反馈、已尝试方法及参与的 Agent
-├── tooling/tool_manager.py        # MCP 工具注册、范围检查、缓存与请求转发
-├── tooling/knowledge_service.py   # MCP Server 调用的知识库业务实现与完整增强检索
-├── tooling/business_store.py      # MCP Server 持有的业务 SQLite、事务、归属与确认检查
+├── config/mcp.json                # MCP server 配置（与 Claude Code 的 .mcp.json 同格式）
+├── mcp_servers/knowledge.py       # 知识 MCP Server（FastMCP）：检索、导入、统计
+├── mcp_servers/business.py        # 业务 MCP Server（FastMCP）：订单、退货、交接
+├── tooling/mcp_host.py            # MCP host：读配置、连接多个 server、tools/list 发现、tools/call 调用
+├── tooling/tool_manager.py        # host 侧参数校验、超时、缓存、熔断与统计
+├── tooling/knowledge_service.py   # 知识 Server 内的增强检索流程
+├── tooling/business_store.py      # 业务 Server 持有的 SQLite、事务、归属校验与提交去重
 ├── tooling/business_schema.sql    # 客户、商品、订单、退货、交接与操作记录表
 ├── fixtures/business_demo.json    # 项目编写的虚构演示业务数据
-├── tooling/mcp_client.py          # 官方 SDK 的 stdio 客户端与子进程生命周期
-├── tooling/mcp_server.py          # 独立 MCP 工具进程
-├── tooling/mcp_protocol.py        # 工具 Schema、调用范围与上下文合同
 ├── tooling/knowledge_base.py      # ChromaDB RAG 知识库
 ├── tooling/hybrid_retrieval.py    # BM25 关键词召回与 RRF 融合
 ├── monitor/performance_monitor.py # Agent/工具在线监控
@@ -439,7 +442,7 @@ curl http://localhost:8000/health
 | `escalated` | 是否成功创建了人工交接 |
 | `latency_ms` | Agent 部分耗时 |
 | `agent_runs` | 本轮每次 Agent 执行：角色、收到的任务、输出、成败、用量、起止时间、`parent`（由谁、通过哪个工具调用产生）和 `tools_used` |
-| `tool_traces` | 所有角色的 MCP 工具调用：执行角色、模型调用编号、实际参数、执行结果、错误、耗时、缓存标记与回执 |
+| `tool_traces` | 所有角色的 MCP 工具调用：执行角色、server、host 调用编号、模型调用编号、实际参数、执行结果、状态、错误与耗时 |
 | `usage` | 本轮模型调用次数、输入/输出 token 和预算上限 |
 | `problem_record` | 更新后的问题处理记录 |
 | `workflow` | 请求编号、checkpoint 编号、执行路径及恢复/缓存标记 |
@@ -478,24 +481,29 @@ curl -N -X POST http://localhost:8000/chat/stream \
 |---|---|---|
 | `concierge` | 唯一与用户对话、唯一能执行写操作的前台 | `delegate`、`load_skill`、退货准备/提交/进度、交接创建/查询 |
 | `investigator` | 查询当前用户的客户、订单、商品事实 | `customer_lookup`、`order_list`、`order_get`、`product_get`、进度查询 |
-| `researcher` | 检索知识库并带出处总结 | `knowledge_search`、`load_skill` |
-| `reviewer` | 写操作执行前的审核（maker-checker） | 只读查询、`knowledge_search`、`load_skill` |
+| `researcher` | 检索知识库并带出处总结 | `search`（知识）、`load_skill` |
+| `reviewer` | 写操作执行前的审核（maker-checker） | 只读查询、`search`（知识）、`load_skill` |
+
+模型看到的 MCP 工具名带 server 前缀，例如 `mcp__business__return_prepare`、`mcp__knowledge__search`；
+上表省略前缀。角色与工具的对应关系写在 `agents/permissions.py`。
 
 ```text
 concierge 收到真实多轮 messages（历史对话 + 本轮消息）
   -> tool_use: delegate(agent="investigator", task="查询 ORD-DEMO-1002 的状态和商品")
      tool_use: delegate(agent="researcher",   task="检索平台退货政策")
        └─ 同一轮的多个 delegate 并发执行；子 Agent 只收到 task 文本，看不到用户原话和前台提示词
-  -> tool_use: return_prepare(...)
-       └─ 执行前自动启动 reviewer：对照动作参数、工具说明和最近对话核对，输出 approve/reject
-          reject 时工具不执行，前台收到「审核未通过：理由」
+  -> tool_use: mcp__business__return_prepare(...)
+       └─ PreToolUse：先运行匹配的 hook（普通代码），再自动启动 reviewer：
+          对照动作参数、工具说明和最近对话核对，输出 approve/reject
+          任一步拒绝时工具不执行，前台收到「执行前检查未通过：理由」或「审核未通过：理由」
   -> 最终回复用户
 ```
 
 设计约束：
 
 - **上下文隔离**：子 Agent 的首条消息就是前台写的自包含任务，因此前台必须把订单号、商品等关键信息写进 task。
-- **只读子 Agent**：写工具的 scope 只包含 `concierge`，子 Agent 和 reviewer 即使拿到工具名也会被 MCP Server 拒绝。
+- **只读子 Agent**：`agents/permissions.py` 只把写工具分给 `concierge`，子 Agent 和 reviewer 的工具清单里没有写工具，
+  模型调用清单外的工具名会被直接拒绝。MCP Server 不知道 Agent 角色，权限只在 host 端决定。
 - **深度为 1**：子 Agent 没有 `delegate` 工具，不会继续委派。
 - **执行顺序**：同一轮中只读工具并发执行，写工具按顺序逐个执行。
 - **审核失败即拒绝**：reviewer 出错、超出预算或输出无法解析时，写操作不执行。
@@ -505,64 +513,80 @@ concierge 收到真实多轮 messages（历史对话 + 本轮消息）
 - **共享预算**：一轮内所有角色共享 `ECHOMIND_TURN_LLM_BUDGET` 次模型调用；子 Agent 会给前台预留最后一次总结调用。
 - **轮数上限**：每个角色有工具轮数和工具调用次数上限，达到后做一轮仅允许回答的调用。
 
-`/search` 和 researcher 的 `knowledge_search` 都由 MCP Server 内唯一的 `KnowledgeService` 完成
+`/search` 和 researcher 的 `mcp__knowledge__search` 都由知识 MCP Server 内唯一的 `KnowledgeService` 完成
 改写、向量与 BM25 召回、RRF 融合与重排。主程序只转发调用。
 
-每个 trace 包含执行角色 `agent_type`、模型返回的 `tool_use_id`、`input`、`executed`、`success`、
-`result`、`error`、`latency_ms` 与 `cached`。`retrievals` 列出每次召回的查询、通道和执行 PID，
-`receipt` 对应整次 MCP 调用。缓存按用户和会话隔离；知识导入成功后检索缓存失效。
+每个 trace 包含执行角色 `agent_type`、模型返回的 `tool_use_id`、`input`、`success`、`status`、`server`、
+host 生成的 `call_id`、`completed_at`、`result`、`error` 与 `latency_ms`。`meta` 是 server 放在结果 `_meta`
+里的诊断信息：知识检索的各路召回与重排标记在 `echomind/search`，业务操作的 SQLite 记录在 `echomind/database`，
+模型看不到这些内容。缓存按用户和会话隔离；知识导入成功后检索缓存失效。
 这些证据随 Agent 结果存入 checkpoint，成功请求重试时直接返回原证据。
 
-### MCP stdio 工具服务
+### MCP 工具服务
 
-后端启动时使用官方 `mcp==1.26.0` SDK 启动 `python -m tooling.mcp_server` 子进程，
-完成 `initialize` 与 `tools/list`，核对工具集合及 Schema，再把已发现的工具提供给 Agent。
-本地模块统一使用 `tooling` 名称，官方 SDK 使用 `mcp`，不保留旧导入路径。
+工具层按标准 MCP 的 host / server 结构组织，参照 Claude Code 的做法：
+
+| 部分 | 位置 | 负责 |
+|---|---|---|
+| server 配置 | `config/mcp.json` | 要连接哪些 server、怎样启动；格式与 Claude Code 的 `.mcp.json` 相同，值支持 `${VAR}`、`${VAR:-默认值}` |
+| MCP Server | `mcp_servers/knowledge.py`、`mcp_servers/business.py` | 用 FastMCP 装饰器定义工具，参数 Schema 由函数签名生成，读写属性用标准 `annotations` 声明 |
+| MCP host | `tooling/mcp_host.py` | 启动每个 server 子进程，`initialize` → `tools/list` 发现工具，命名为 `mcp__<server>__<tool>`，用 `tools/call` 调用 |
+| 调用中间层 | `tooling/tool_manager.py` | 按 server 声明的 Schema 校验参数，超时、缓存、熔断与统计 |
+| 权限 | `agents/permissions.py` | 每个角色可用的工具、哪些工具执行前必须审核（相当于 Claude Code 子 Agent 的 `tools` 与 permissions） |
+| PreToolUse hook | `agents/hooks.py` | 工具执行前的确定性检查（普通代码），在 reviewer 之前运行 |
+
+host 不认识任何具体工具：新增一个 server 只需在 `config/mcp.json` 中登记，再在 `agents/permissions.py`
+中把它的工具分给需要的角色；没有分配的工具不会出现在任何 Agent 的工具清单里。
 
 ```text
-模型 tool_use
-  -> 后端检查 Agent 可用范围与参数
-  -> MCP Client 发送一次完整的 tools/call（stdin/stdout JSON-RPC）
-  -> 独立 MCP Server 再检查会话凭据、调用范围和 JSON Schema
-  -> Server 完成改写、向量与 BM25 召回、RRF 融合和重排
-  -> 完整增强检索结果及服务端回执
+模型 tool_use（例如 mcp__business__return_submit）
+  -> Toolbox：工具在本角色的权限内
+  -> PreToolUse：匹配的 hook（确定性检查）→ 需要审核的工具启动 reviewer
+  -> ToolManager：按 inputSchema 校验参数、缓存、熔断
+  -> MCPHost：tools/call（stdin/stdout JSON-RPC），_meta 中带调用身份
+  -> MCP Server：按自己的 Schema 再校验参数，按用户身份校验数据归属，执行
+  -> CallToolResult：content 给模型，structuredContent 给程序，_meta 放诊断信息
   -> 模型 tool_result，继续决策
 ```
 
-| MCP 工具 | 允许的调用范围 | 写操作 / 需审核 | 用途 |
-|---|---|---|---|
-| `knowledge_search` | researcher / reviewer / admin | 否 | Server 完整执行增强检索 |
-| `knowledge_add` / `knowledge_stats` | admin | — | 知识导入、文件上传、统计接口 |
-| `customer_lookup` | investigator / reviewer | 否 | 定位当前后台用户关联的客户 |
-| `order_list` / `order_get` | investigator / reviewer | 否 | 当前用户订单列表与明细 |
-| `product_get` | investigator / reviewer | 否 | 商品介绍、标价 |
-| `return_prepare` / `return_submit` | concierge | 写 / 审核 | 准备退货、用户下一轮确认后正式提交 |
-| `handoff_create` | concierge | 写 / 审核 | 持久化人工交接申请，需用户要求或同意 |
-| `return_status` / `handoff_status` | concierge / investigator / reviewer | 否 | 读取退货进度、待确认明细与交接记录 |
-| `business_stats` | admin | — | 业务库路径、来源与表数量 |
+| MCP 工具（省略 `mcp__<server>__` 前缀） | server | 只读 | 分配给 | 执行前 |
+|---|---|---|---|---|
+| `search` | knowledge | 是 | researcher / reviewer | — |
+| `add_documents` / `stats` | knowledge | 否 / 是 | 无（只供管理接口） | — |
+| `customer_lookup` / `order_list` / `order_get` / `product_get` | business | 是 | investigator / reviewer | — |
+| `return_status` / `handoff_status` | business | 是 | concierge / investigator / reviewer | — |
+| `return_prepare` | business | 否 | concierge | reviewer |
+| `return_submit` | business | 否 | concierge | 确认 hook + reviewer |
+| `handoff_create` | business | 否 | concierge | reviewer |
+| `stats` | business | 是 | 无（只供管理接口） | — |
 
-调用范围就是角色名，由 MCP Server 在每次调用时校验 `agent_type`；绕过主进程直接调用也会被拒绝。
-调用角色、用户编号、会话编号、请求编号和模型工具调用编号，
-由后端通过 MCP `_meta` 传递，模型参数不能覆盖。子进程会验证每次启动生成的私有会话凭据；
-Server 通过显式白名单接收现有模型配置（API Key、模型名、Base URL、CLAUDE_MAX_TOKENS），
-用于自己发起改写和重排的模型请求；不继承 Redis 配置。这是后端与工具进程的范围检查，现有 HTTP 接口尚未提供账户登录鉴权。
+调用身份（用户编号、会话编号、请求编号）由 host 放在 `tools/call` 请求的 `_meta["echomind/identity"]` 中，
+模型参数不能覆盖；server 只用它做数据归属校验，收不到对话内容和 Agent 角色。
+子进程只拿到 `config/mcp.json` 中为它列出的环境变量（以及 SDK 默认放行的 PATH、HOME 等）：
+知识 server 拿到模型配置用于改写和重排，业务 server 只拿到业务库路径，都不继承 Redis 配置。
+这是后端与工具进程之间的边界，现有 HTTP 接口尚未提供账户登录鉴权。
 
-三个 MCP 知识工具由子进程执行，`/knowledge/add`、`/knowledge/upload`、`/knowledge/stats` 也通过 MCP。
-检索演示接口 `/search` 同样调用 MCP 的 `knowledge_search`，使用与聊天工具相同的服务实例和知识库连接。
-主进程的工具管理器只负责定义、范围检查、缓存和转发，不代 Server 做改写或重排。
-`mcp_server.py` 负责 MCP 协议、权限检查、超时和调用日志；`knowledge_service.py` 负责具体的知识库业务流程，
-由 Server 调用，不是另一个独立服务。演示每次都执行真实 MCP 调用，聊天工具仍可复用缓存结果。
+`/knowledge/add`、`/knowledge/upload`、`/knowledge/stats`、`/business/stats` 由管理接口直接调用对应的 MCP 工具；
+检索演示接口 `/search` 调用 `mcp__knowledge__search`，与聊天工具使用同一个 server 进程和知识库连接。
 导入每次最多 100 篇，每篇正文最多 50000 字；上传文件仍先检查 10MB 大小限制。
 
-执行证据新增 `transport=stdio`、`execution_status` 和 `receipt`。
-回执包含 `server_pid`、`call_id`、`request_id`、`tool_use_id`，可与服务端日志相互核对。
-缓存命中时不会再次发起 MCP 调用，`cached=true`、`executed=false`，保留原调用回执。
-成功请求的工具证据仍随 checkpoint 保存。
+每次调用的 `status`：
+
+| status | 含义 |
+|---|---|
+| `succeeded` | server 正常返回 |
+| `error` | server 返回 `isError`：业务规则拒绝（如超出退货期）或工具内部失败，连接正常 |
+| `rejected` | host 没有发出调用：工具不在权限内、参数不合法、hook 或 reviewer 拒绝、熔断中 |
+| `unknown` | 没有拿到答复（超时、进程退出），执行结果未确认，不能由模型推断成功 |
+| `cached` | 直接使用缓存结果，没有再次调用 |
+
+熔断器只统计 `unknown`，它保护的是 server 的可用性；业务规则拒绝不会触发熔断。
+只读且配置了 `cache_ttl` 的工具才会缓存（目前只有知识检索），写工具和业务查询每次都读取最新状态。
 
 ### 业务 SQLite 与退货链路
 
-业务操作全部在 MCP Server 中执行固定的参数化 SQL，主程序不直接打开业务 SQLite，也不向模型提供任意 SQL 执行工具。
-`knowledge_*` 交给 `KnowledgeService`，其余业务工具交给 `BusinessStore`。启动时自动建表和导入一次演示数据。
+业务操作全部在业务 MCP Server 中执行固定的参数化 SQL，主程序不直接打开业务 SQLite，也不向模型提供任意 SQL 执行工具。
+启动时自动建表和导入一次演示数据。
 
 | 项目 | 路径或说明 |
 |---|---|
@@ -576,7 +600,7 @@ Server 通过显式白名单接收现有模型配置（API Key、模型名、Bas
 
 业务表为 `customers`、`products`、`orders`、`order_items`、`return_preparations`、`returns`、`return_events`、`handoffs`，
 另有 `business_meta` 保存来源、`business_operations` 保存每次成功业务工具操作的请求、调用编号、执行 PID 和变更行数。
-工具结果中的 `data.database` 可与 MCP 回执、`logs/mcp-tools.jsonl` 和 SQLite 操作记录相互核对。
+工具结果 `_meta["echomind/database"]`（trace 的 `meta`）中的 `call_id`、`operation_id` 可与 SQLite 操作记录相互核对。
 `rows_changed` 不计算操作日志自身；重复提交会增加调用日志，但不会增加退货单、事件或已退数量。
 
 演示账号与订单：
@@ -602,16 +626,20 @@ Server 通过显式白名单接收现有模型配置（API Key、模型名、Bas
   -> 模型完整原样展示 preparation.display_text，等待下一轮
 用户明确确认
   -> 模型调用 return_status 找回 preparation_id，再调用 return_submit
-  -> Server 核对后端传来的本轮用户原话、上一轮展示内容、用户与会话、实付金额和剩余数量
+  -> host 的确认 hook 核对本轮用户原话、上一轮展示内容（对话不发给 server）
+  -> reviewer 审核
+  -> Server 核对用户与会话、不在准备的同一轮、实付金额和剩余数量
   -> 单个 BEGIN IMMEDIATE 事务写退货单和事件，更新已退数量、订单退货状态、待确认状态
   -> 模型再次调用 return_status，核对落库结果再回答
 重复提交同一 preparation_id
   -> 返回同一 return_id、replayed=true、rows_changed=0
 ```
 
-确认信息只由后端通过私有 `_meta` 提供，模型没有 `confirmed=true`、确认原话或身份覆盖参数。
-Server 要求上一轮完整展示明细，拒绝准备与提交发生在同一请求；“不确认”、引用确认话术等不会触发提交。
+模型没有 `confirmed=true`、确认原话或身份覆盖参数。确认由 host 的 PreToolUse hook（`agents/hooks.py`）检查：
+它通过只读的 `return_status` 取回待确认明细，要求上一轮客服回复完整展示了 `display_text`，
+本轮用户原话是确认口令；这是普通代码，提示词注入改变不了结论。“不确认”、引用确认话术等不会触发提交。
 一份待确认明细时可以回复“确认提交”；多份明细并存时需回复对应的 `confirmation_text`。
+Server 另外拒绝准备与提交发生在同一请求。
 已提交的同一编号可安全重试，数据库唯一约束和事务同时防止并发重复写入；写入途中失败会整体回滚。
 业务工具不缓存，每次查询都读取 SQLite 最新状态。超时或连接中断仍标记结果未确认，不能由模型推断成功。
 
@@ -622,7 +650,7 @@ Swagger `/chat` 可使用以下第一轮请求：
 ```
 
 看到完整明细后，使用同一 `user_id`、`conv_id` 和新的 `client_request_id` 发送“确认提交”。
-查看 `tool_traces` 中的真实参数、`result.data.database`、`receipt.server_pid` 及退货编号；
+查看 `tool_traces` 中的真实参数、`meta["echomind/database"]` 及退货编号；
 再发送“查询这笔退货进度”，或使用 `GET /business/stats` 查看表数量。退款状态保持 `not_issued`，未调用真实支付系统。
 
 可以在 Swagger 或以下接口查看实时连接状态：
@@ -631,14 +659,11 @@ Swagger `/chat` 可使用以下第一轮请求：
 curl http://localhost:8000/mcp/status
 ```
 
-`/health` 也会检测 MCP 连通性。子进程与后端在同一个容器里，关闭后端会回收子进程。
-启动/握手默认超时 30 秒，Server 内整次增强检索与主进程演示均限时 90 秒，导入执行超时 60 秒。
-断链、传输超时或结果合同错误会报告未确认/不可用，不自动重试，不改走本地直调；重启后端可建立新连接。
+`/health` 也会检测每个 server 的连通性。子进程与后端在同一个容器里，关闭后端会回收子进程。
+启动/握手默认超时 30 秒；知识检索在 server 内限时 90 秒，host 给它 95 秒，导入 60 秒，业务工具 20 秒。
+单次超时只影响这一次调用，连接仍可用；进程退出会把该 server 标记为断开，不自动重试，不改走本地直调；重启后端可建立新连接。
 
-日志保存到已有 Docker 日志挂载目录：
-
-- `logs/mcp-server.log`：进程启动、诊断及工具执行日志；协议独占 stdout，日志写 stderr。
-- `logs/mcp-tools.jsonl`：服务端收到/拒绝/完成调用的记录，含原始参数、调用上下文、内部子查询、重排标记、结果数量、错误及耗时；不记录会话凭据。
+每个 server 的 stderr 写入 `logs/mcp-<server>.log`（协议独占 stdout）。业务操作另记在 SQLite 的 `business_operations` 表。
 
 MCP stdio 的运行方式参考 [官方 Python SDK](https://github.com/modelcontextprotocol/python-sdk/tree/v1.26.0)。
 
@@ -704,7 +729,7 @@ CLI 可通过 `python -m api.main --cli --conv-id chat-1` 接续会话，输入 
 
 ### 5.5 `/search`
 
-用途：主动调用 MCP `knowledge_search`，运行知识检索和 RAG 检索优化。
+用途：主动调用 MCP 工具 `mcp__knowledge__search`，运行知识检索和 RAG 检索优化。
 
 Query 参数：
 
@@ -999,7 +1024,7 @@ curl -X POST "http://localhost:8000/search?query=退款需要多久到账&top_k=
 }
 ```
 
-检索演示接口 `/search` 和聊天模型的 `knowledge_search` 统一交给 MCP Server，在其中执行完整检索流程：
+检索演示接口 `/search` 和聊天模型的 `mcp__knowledge__search` 统一交给知识 MCP Server，在其中执行完整检索流程：
 
 ```text
 原始查询           -> BM25 关键词召回
@@ -1369,14 +1394,14 @@ API 和 CLI 在每次回答前，会读取当前问题记录，并用本轮用�
 可在 Swagger 或 HTTP 响应中查看。记录保留实际客服回复，结构化历史建议会在下一轮提取。
 
 聊天响应中的 `tool_traces` 提供执行证据，可在 Swagger 或 HTTP 响应中查看实际参数、
-返回结果、错误、执行 Agent、MCP 调用编号、进程 PID 和耗时。业务工具结果还包含
+返回结果、错误、执行 Agent、server、host 调用编号和耗时。业务工具的 `meta` 还包含
 SQLite 路径、操作编号、读写类型和业务变更行数（不包含操作日志）。
-通过 `cached`、`executed`、`success`、`execution_status` 和 `error` 区分缓存命中（`cached`）、
-未进入执行（`rejected`）、业务规则拒绝（`refused`，如超出退货期）、执行失败（`failed`）及结果未确认（`unknown`）。
-业务规则拒绝说明工具工作正常，不计入工具失败率，也不触发熔断；重复退货提交可检查 `replayed` 和 `rows_changed`。
+`status` 区分成功（`succeeded`）、server 返回错误（`error`，如超出退货期）、未发出调用（`rejected`）、
+缓存命中（`cached`）及结果未确认（`unknown`）。
+server 返回错误说明连接正常，不计入工具可用率，也不触发熔断；重复退货提交可检查 `replayed` 和 `rows_changed`。
 
 问题记录中的 `facts` 继续只保存带用户原话的描述，`verified_facts` 单独保存成功 MCP
-调用的参数、原始数据和回执。它由后端根据真实调用结果直接写入，不由模型生成，
+调用的 server、调用编号、参数和原始数据。它由后端根据真实调用结果直接写入，不由模型生成，
 也不从客服回复推断。失败、空结果、未确认结果不进入核实结果；缓存复用不重复记账。
 同一 `call_id` 只保留一份，重试 checkpoint 不重复增加；切换问题不继承旧问题的证据。
 每个问题最多保留最近 12 次核实结果，每次结果数据最多 6000 字节，超出时明确标记
@@ -1610,8 +1635,10 @@ curl http://localhost:8000/monitor
     "review_decisions": {"approve": 4, "reject": 1}
   },
   "tool_stats": {
-    "knowledge_search": {
+    "mcp__knowledge__search": {
       "total": 5,
+      "errors": 0,
+      "failures": 0,
       "success_rate": 1.0,
       "avg_latency_ms": 80.2,
       "consecutive_fails": 0,
@@ -1628,11 +1655,12 @@ curl http://localhost:8000/monitor
 | 指标 | 含义 |
 |------|------|
 | `runs` / `total` | 角色执行次数 / 工具调用次数 |
-| `success_rate` | 成功率 |
+| `success_rate` | 角色成功率；工具为可用率（拿到 server 答复的比例） |
+| `errors` / `failures` | 工具返回 `isError` 的次数 / 没有拿到答复的次数 |
 | `avg_ms` / `avg_latency_ms` | 平均延迟 |
 | `input_tokens` / `output_tokens` | 角色累计 token 用量 |
 | `review_decisions` | reviewer 通过、拒绝次数 |
-| `consecutive_fails` | 工具连续失败次数 |
+| `consecutive_fails` | 工具连续没有拿到答复的次数 |
 | `circuit_state` | 工具熔断器状态，可能是 `closed`、`open`、`half_open` |
 
 Prometheus 页面：

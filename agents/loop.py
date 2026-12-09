@@ -12,6 +12,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from agents import events
 from core.llm_utils import extract_text_content, get_max_tokens
+from tooling.tool_manager import identity_of
 
 logger = logging.getLogger(__name__)
 
@@ -78,14 +79,14 @@ class ToolOutcome:
     success: bool
     data: Any = None
     error: str = ""
-    executed: bool = False
-    cached: bool = False
-    execution_status: str = "rejected"
-    transport: str = "local"
-    receipt: Dict[str, Any] = field(default_factory=dict)
-    retrievals: List[Dict[str, Any]] = field(default_factory=list)
+    status: str = "rejected"    # succeeded / error / rejected / unknown / cached，含义见 tooling/tool_manager.py
+    source: str = "local"       # local：delegate、load_skill；mcp：MCP server 上的工具
+    server: str = ""
+    call_id: str = ""
+    completed_at: str = ""
+    meta: Dict[str, Any] = field(default_factory=dict)
     subagent: Optional[AgentRun] = None    # delegate 触发的子 Agent
-    review: Optional[AgentRun] = None      # 写操作前的 Reviewer 执行
+    review: Optional[AgentRun] = None      # 执行前的 Reviewer 执行
 
 
 @dataclass
@@ -94,19 +95,21 @@ class LocalTool:
     handler: Callable[[Dict[str, Any], Dict[str, Any]], Awaitable[ToolOutcome]]
 
 
-# (tool_name, params, context) -> (是否放行, 理由, Reviewer 执行记录)
-Guard = Callable[[str, Dict[str, Any], Dict[str, Any]], Awaitable[tuple[bool, str, AgentRun]]]
+# (tool_name, params, context) -> (是否放行, 拒绝理由, Reviewer 执行记录)
+PreToolUse = Callable[[str, Dict[str, Any], Dict[str, Any]], Awaitable[tuple[bool, str, Optional[AgentRun]]]]
 
 
 class Toolbox:
-    """一个角色在一次执行中可用的全部工具：MCP 工具（按 scope）+ 本地工具（delegate / load_skill）。"""
+    """一个角色在一次执行中可用的全部工具：permissions 允许的 MCP 工具 + 本地工具（delegate / load_skill）。"""
 
-    def __init__(self, role: str, tool_manager, local_tools=(), guard: Optional[Guard] = None):
+    def __init__(self, role: str, tool_manager, permissions, local_tools=(),
+                 pre_tool_use: Optional[PreToolUse] = None):
         self.role = role
         self.tool_manager = tool_manager
+        self.permissions = permissions
         self.local = {tool.definition["name"]: tool for tool in local_tools}
-        self.guard = guard
-        self._mcp = {d["name"]: d for d in tool_manager.definitions(role)} if tool_manager else {}
+        self.pre_tool_use = pre_tool_use
+        self._mcp = {d["name"]: d for d in tool_manager.definitions(lambda name: permissions.allows(role, name))}
 
     def definitions(self) -> List[Dict[str, Any]]:
         return [copy.deepcopy(d) for d in self._mcp.values()] + [copy.deepcopy(t.definition) for t in self.local.values()]
@@ -115,23 +118,24 @@ class Toolbox:
         return set(self._mcp) | set(self.local)
 
     def is_write(self, name: str) -> bool:
-        return name in self._mcp and self.tool_manager.policy(name).write
+        """没有声明只读的 MCP 工具都按有副作用处理，同一轮内串行执行。"""
+        return name in self._mcp and not self.tool_manager.is_read_only(name)
 
     async def call(self, name: str, params: Dict[str, Any], context: Dict[str, Any]) -> ToolOutcome:
         if name in self.local:
             return await self.local[name].handler(params, context)
         review = None
-        if self.tool_manager.policy(name).review:
-            if self.guard is None:
-                return ToolOutcome(False, error="该操作需要审核，但当前没有配置审核")
-            approved, reason, review = await self.guard(name, params, context)
-            if not approved:
-                return ToolOutcome(False, error=f"审核未通过：{reason}", review=review)
-        result = await self.tool_manager.call(name, params, context)
+        if self.pre_tool_use is not None:
+            allowed, reason, review = await self.pre_tool_use(name, params, context)
+            if not allowed:
+                return ToolOutcome(False, error=reason, review=review)
+        elif self.permissions.needs_review(name):
+            return ToolOutcome(False, error="该操作需要审核，但当前没有配置审核")
+        result = await self.tool_manager.call(name, params, identity_of(context))
         return ToolOutcome(
-            success=result.success, data=result.data, error=result.error, executed=result.executed,
-            cached=result.cached, execution_status=result.execution_status, transport="stdio",
-            receipt=result.receipt, retrievals=result.retrievals, review=review,
+            success=result.success, data=result.data, error=result.error, status=result.status, source="mcp",
+            server=result.server, call_id=result.call_id, completed_at=result.completed_at, meta=result.meta,
+            review=review,
         )
 
 
@@ -249,16 +253,15 @@ class AgentLoop:
                         "agent_type": context["agent_type"], "tool_name": call.get("name"),
                         "tool_use_id": call["id"], "input": copy.deepcopy(call.get("input")),
                         "success": outcome.success, "error": outcome.error, "result": sent,
-                        "executed": outcome.executed, "cached": outcome.cached,
-                        "execution_status": outcome.execution_status, "transport": outcome.transport,
-                        "receipt": outcome.receipt, "retrievals": outcome.retrievals,
+                        "status": outcome.status, "source": outcome.source, "server": outcome.server,
+                        "call_id": outcome.call_id, "completed_at": outcome.completed_at, "meta": outcome.meta,
                         "started_at": started, "latency_ms": round((ended - started) * 1000, 1),
                         "subagent": outcome.subagent.to_dict() if outcome.subagent else None,
                         "review": outcome.review.to_dict() if outcome.review else None,
                     })
                     events.emit({"type": "tool_end", "run_id": self.run_id, "agent": context["agent_type"],
                                  "tool": call.get("name"), "tool_use_id": call["id"], "success": outcome.success,
-                                 "status": outcome.execution_status, "error": outcome.error})
+                                 "status": outcome.status, "error": outcome.error})
                     logger.info("工具调用 request_id=%s agent=%s tool=%s success=%s",
                                 context["request_id"], context["agent_type"], call.get("name"), outcome.success)
                     results.append({"type": "tool_result", "tool_use_id": call["id"],

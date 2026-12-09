@@ -1,19 +1,15 @@
-"""Agent 测试用的 MCP 服务：生产协议、真实业务 SQLite、真实模型改写与重排。
+"""Agent 测试用的知识 MCP Server：生产的工具定义、真实模型改写与重排。
 
 与生产唯一的区别是知识库：用内存 BM25 代替 ChromaDB 向量库（测试环境不启动 Chroma），
-并预置几篇演示政策文档。
+并预置几篇演示政策文档。业务工具直接使用生产的 mcp_servers.business。
 """
 import asyncio
 import json
-import os
 from pathlib import Path
 
-from mcp.server.stdio import stdio_server
-
-from tooling.business_store import BusinessStore
+from mcp_servers.knowledge import model_config, serve
 from tooling.hybrid_retrieval import BM25Index
 from tooling.knowledge_service import KnowledgeService
-from tooling.mcp_server import build_server
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY_DOCS = [
@@ -47,19 +43,5 @@ class MemoryKnowledge:
         return BM25Index(self.documents).search(query, top_k)
 
 
-async def main():
-    config = {"api_key": os.environ["ANTHROPIC_API_KEY"], "model": os.environ["ANTHROPIC_MODEL"]}
-    if os.getenv("ANTHROPIC_BASE_URL"):
-        config["base_url"] = os.environ["ANTHROPIC_BASE_URL"]
-    service = KnowledgeService(config, knowledge=MemoryKnowledge())
-    business = BusinessStore(os.environ["BUSINESS_DB_PATH"])
-    server = build_server(service, business, os.environ["ECHOMIND_MCP_TOKEN"], os.environ["ECHOMIND_MCP_AUDIT_PATH"])
-    try:
-        async with stdio_server() as (read, write):
-            await server.run(read, write, server.create_initialization_options())
-    finally:
-        await service.close()
-
-
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(serve(KnowledgeService(model_config(), knowledge=MemoryKnowledge())))

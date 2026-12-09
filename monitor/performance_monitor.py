@@ -90,7 +90,7 @@ class AnomalyDetector:
 # ── 性能监控器 ────────────────────────────────────────────────────────────────
 
 class PerformanceMonitor:
-    """采集 AgentRuntime 和 MCPToolManager 在处理请求时实时更新的统计，不额外埋点。"""
+    """采集 AgentRuntime 和 ToolManager 在处理请求时实时更新的统计，不额外埋点。"""
 
     # 告警阈值
     THRESHOLDS = {

@@ -1,4 +1,4 @@
-"""MCP Server 的知识库检索流程：查询改写、混合召回、融合与重排。"""
+"""知识 MCP Server 的检索流程：查询改写、混合召回、融合与重排。"""
 import asyncio
 import json
 import logging
@@ -7,14 +7,14 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Tuple
 
 from anthropic import AsyncAnthropic
-from jsonschema import ValidationError
 from core.llm_utils import extract_text_content, get_max_tokens
 from tooling.hybrid_retrieval import rrf
-from tooling.mcp_protocol import CATALOG, validate_arguments
 
 logger = logging.getLogger(__name__)
 _CANDIDATE_LIMIT = 20
 _RERANK_TIMEOUT = 30
+# 一次检索的总时限；host 给这个工具的超时要比它长，留出返回结果的时间。
+SEARCH_TIMEOUT = 90
 
 
 @dataclass
@@ -39,8 +39,8 @@ class KnowledgeService:
             if self._kb is None:
                 from tooling.knowledge_base import KnowledgeBase
                 self._kb = await asyncio.to_thread(
-                    KnowledgeBase, chroma_host=os.getenv("CHROMA_HOST", "localhost"),
-                    chroma_port=int(os.getenv("CHROMA_PORT", "8001")),
+                    KnowledgeBase, chroma_host=os.getenv("CHROMA_HOST") or "localhost",
+                    chroma_port=int(os.getenv("CHROMA_PORT") or "8001"),
                 )
             return self._kb
 
@@ -55,13 +55,12 @@ class KnowledgeService:
     async def _retrieve_bm25(self, query, top_k):
         return await (await self.get()).search_bm25_async(query, top_k)
 
-    async def call(self, name, arguments, context):
-        if name == "knowledge_search":
-            return await self.search_with_rewrite(arguments["query"], arguments.get("top_k", 5))
+    async def stats(self):
+        return {"total_chunks": await (await self.get()).doc_count_async()}
+
+    async def add_documents(self, documents):
         kb = await self.get()
-        if name == "knowledge_stats":
-            return {"total_chunks": await kb.doc_count_async()}
-        count = await kb.add_documents_async(arguments["documents"])
+        count = await kb.add_documents_async(documents)
         return {"added_chunks": count, "total_chunks": await kb.doc_count_async()}
 
     async def close(self):
@@ -116,12 +115,8 @@ class KnowledgeService:
     ) -> SearchResult:
         """原始问题走 BM25，原始问题及改写走向量召回，最后融合与重排。"""
         loop = asyncio.get_running_loop()
-        # 在 MCP 总超时之前留出时间返回已经完成的融合结果。
-        rerank_deadline = loop.time() + CATALOG["knowledge_search"].timeout - 1
-        try:
-            validate_arguments(CATALOG["knowledge_search"].schema, {"query": query, "top_k": top_k})
-        except ValidationError as ex:
-            raise ValueError(ex.message) from ex
+        # 在总时限之前留出时间返回已经完成的融合结果。
+        rerank_deadline = loop.time() + SEARCH_TIMEOUT - 1
         # 1. 查询改写：生成多角度子查询
         sub_queries = await self.rewrite_query(query, n=3)
         logger.info(f"查询改写: {query!r} → {sub_queries}")

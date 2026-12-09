@@ -1,64 +1,60 @@
-"""MCP 工具注册表：按角色暴露工具定义，转发调用，并提供缓存、超时与熔断。
+"""host 侧的工具调用中间层：参数校验、缓存、超时、熔断和统计。
 
-工具业务流程在 MCP Server 中执行；角色权限在 Server 端再次校验。
+工具来自 MCPHost 的动态发现。这里不认识具体工具，超时和缓存按 ToolSettings 中的通配符模式匹配。
+
+一次调用的 status：
+- succeeded：server 正常返回
+- error：server 返回 isError（业务规则拒绝或工具内部失败），这是 server 的答复，连接正常
+- rejected：host 没有发出调用（工具不存在、参数不合法、熔断中）
+- unknown：没有拿到答复（超时、断开），执行结果未知，不能自动重试写操作
+- cached：直接使用缓存结果
+熔断器只统计 unknown：它保护的是 server 的可用性，不是业务结果。
 """
 import asyncio
 import copy
+import fnmatch
 import hashlib
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
-from jsonschema import ValidationError
+from jsonschema import Draft202012Validator, ValidationError
+from mcp.types import TextContent
 
-from tooling.mcp_client import MCPProtocolError, MCPTransportError
-from tooling.mcp_protocol import ToolPolicy, validate_arguments
+from tooling.mcp_host import HostTool, MCPError, MCPHost
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ToolSettings:
+    timeout: float = 30
+    cache_ttl: float = 0                 # 只对只读工具生效
+    invalidates: tuple[str, ...] = ()    # 成功后清空这些工具（通配符）的缓存
+
+
+# 本项目两个 server 的运行策略；没有匹配的工具使用默认值。
+ECHOMIND_TOOL_SETTINGS = {
+    "mcp__knowledge__search": ToolSettings(timeout=95, cache_ttl=300),
+    "mcp__knowledge__add_documents": ToolSettings(timeout=60, invalidates=("mcp__knowledge__search",)),
+    "mcp__business__*": ToolSettings(timeout=20),
+}
+
+
+def identity_of(context: Mapping[str, Any]) -> Dict[str, str]:
+    """从 Agent 的调用上下文中取出发给 server 的身份；对话内容和 Agent 角色不发给 server。"""
+    return {key: context[key] for key in ("user_id", "conv_id", "request_id")}
 
 
 class CircuitState(Enum):
     CLOSED    = "closed"
     OPEN      = "open"
     HALF_OPEN = "half_open"
-
-
-@dataclass
-class ToolResult:
-    success:          bool
-    data:             Any
-    tool_name:        str
-    error:            str = ""
-    cached:           bool = False
-    latency_ms:       float = 0.0
-    reranked:         bool = False
-    executed:         bool = False   # 是否实际到达 MCP Server 执行（缓存命中不算）
-    execution_status: str = "rejected"
-    receipt:          Dict[str, Any] = field(default_factory=dict)
-    retrievals:       List[Dict[str, Any]] = field(default_factory=list)
-
-
-@dataclass
-class ToolStats:
-    """只统计已经结束的调用；refused 是业务规则拒绝，属于工具正常工作，不计入失败。"""
-    total:             int = 0
-    success:           int = 0
-    refused:           int = 0
-    failed:            int = 0
-    executed:          int = 0
-    total_latency_ms:  float = 0.0
-    consecutive_fails: int = 0
-
-    @property
-    def success_rate(self) -> float:
-        return 1 - self.failed / self.total if self.total else 1.0
-
-    @property
-    def avg_latency_ms(self) -> float:
-        return self.total_latency_ms / self.executed if self.executed else 0.0
 
 
 class CircuitBreaker:
@@ -92,157 +88,188 @@ class CircuitBreaker:
 
 
 @dataclass
-class Tool:
-    name:        str
-    description: str
-    schema:      Dict[str, Any]
-    policy:      ToolPolicy
-    stats:   ToolStats      = field(default_factory=ToolStats, init=False)
-    breaker: CircuitBreaker = field(default_factory=CircuitBreaker, init=False)
+class ToolResult:
+    success: bool
+    data: Any
+    tool_name: str
+    error: str = ""
+    status: str = "rejected"
+    server: str = ""
+    call_id: str = ""        # host 为每次实际发出的调用生成的编号
+    completed_at: str = ""
+    meta: Dict[str, Any] = field(default_factory=dict)   # server 在结果 _meta 中附带的诊断信息
+    latency_ms: float = 0.0
+
+    @property
+    def cached(self) -> bool:
+        return self.status == "cached"
 
 
-class MCPToolManager:
-    def __init__(self, client):
-        self.mcp_client = client
-        self._tools: Dict[str, Tool] = {}
-        self._cache: Dict[tuple[str, str], tuple] = {}
+@dataclass
+class ToolStats:
+    total:             int = 0
+    errors:            int = 0     # server 返回 isError
+    failures:          int = 0     # 没有拿到答复
+    answered:          int = 0
+    total_latency_ms:  float = 0.0
+    consecutive_fails: int = 0
+
+    @property
+    def success_rate(self) -> float:
+        """可用率：发出的调用中拿到 server 答复的比例。"""
+        return 1 - self.failures / self.total if self.total else 1.0
+
+    @property
+    def avg_latency_ms(self) -> float:
+        return self.total_latency_ms / self.answered if self.answered else 0.0
+
+
+class ToolManager:
+    def __init__(self, host: MCPHost, settings: Mapping[str, ToolSettings] = ECHOMIND_TOOL_SETTINGS):
+        self.host = host
+        self.settings = dict(settings)
+        self._stats: Dict[str, ToolStats] = {}
+        self._breakers: Dict[str, CircuitBreaker] = {}
+        self._validators: Dict[str, Draft202012Validator] = {}
+        self._cache: Dict[tuple[str, str], tuple[ToolResult, float]] = {}
         self._cache_versions: Dict[str, int] = {}
 
     async def start(self) -> None:
-        await self.mcp_client.start()
-        for discovered in self.mcp_client.tools:
-            policy = self.mcp_client.catalog[discovered.name]
-            self._tools[discovered.name] = Tool(discovered.name, discovered.description,
-                                                discovered.inputSchema, policy)
+        await self.host.start()
+        for name, tool in self.host.tools.items():
+            self._stats[name], self._breakers[name] = ToolStats(), CircuitBreaker()
+            self._validators[name] = Draft202012Validator(tool.input_schema)
 
     async def close(self) -> None:
-        await self.mcp_client.close()
+        await self.host.close()
 
-    def policy(self, name: str) -> Optional[ToolPolicy]:
-        tool = self._tools.get(name)
-        return tool.policy if tool else None
+    # ── 工具信息 ──────────────────────────────────────────────────────────────
 
-    def definitions(self, role: str) -> List[Dict[str, Any]]:
-        """该角色可见的 Anthropic 原生工具定义。"""
-        return [{"name": tool.name, "description": tool.description, "input_schema": copy.deepcopy(tool.schema)}
-                for tool in self._tools.values() if role in tool.policy.scopes]
+    @property
+    def tools(self) -> Dict[str, HostTool]:
+        return self.host.tools
 
-    async def call(self, name: str, params: Dict[str, Any], context: Dict[str, Any], *,
-                   use_cache: bool = True) -> ToolResult:
-        """范围与参数校验 → 缓存 → 熔断 → MCP 执行 → 缓存写入。"""
-        tool = self._tools.get(name)
-        if tool is None:
-            return ToolResult(False, None, name, error=f"工具不存在: {name}")
-        if context.get("agent_type") not in tool.policy.scopes:
-            return ToolResult(False, None, name, error="当前角色不允许使用此工具")
+    def definitions(self, allow: Callable[[str], bool]) -> List[Dict[str, Any]]:
+        """allow 返回 True 的工具，转换成 Anthropic 原生工具定义。"""
+        return [copy.deepcopy(tool.definition()) for name, tool in self.tools.items() if allow(name)]
+
+    def is_read_only(self, name: str) -> bool:
+        return name in self.tools and self.tools[name].read_only
+
+    def settings_for(self, name: str) -> ToolSettings:
+        return next((value for pattern, value in self.settings.items() if fnmatch.fnmatchcase(name, pattern)),
+                    ToolSettings())
+
+    def validate(self, name: str, params: Dict[str, Any]) -> None:
+        """按 server 声明的 inputSchema 校验参数；不合法时抛出 ValueError。"""
+        if name not in self.tools:
+            raise ValueError(f"工具不存在: {name}")
         try:
-            validate_arguments(tool.schema, params)
+            self._validators[name].validate(params)
+            json.dumps(params, allow_nan=False)
         except ValidationError as ex:
-            tool.stats.total += 1
-            tool.stats.failed += 1
-            return ToolResult(False, None, name, error=ex.message)
+            raise ValueError(ex.message) from ex
+        except (TypeError, ValueError) as ex:
+            raise ValueError("工具参数不是合法 JSON") from ex
+
+    # ── 调用 ──────────────────────────────────────────────────────────────────
+
+    async def call(self, name: str, params: Dict[str, Any], identity: Dict[str, str], *,
+                   use_cache: bool = True) -> ToolResult:
+        """参数校验 → 缓存 → 熔断 → tools/call → 缓存写入。"""
+        try:
+            self.validate(name, params)
         except ValueError as ex:
-            tool.stats.total += 1
-            tool.stats.failed += 1
             return ToolResult(False, None, name, error=str(ex))
-
-        if use_cache and tool.policy.cache_ttl > 0:
-            cached = self._get_cache(name, params, context)
+        settings, stats, breaker = self.settings_for(name), self._stats[name], self._breakers[name]
+        cacheable = settings.cache_ttl > 0 and self.is_read_only(name)
+        if use_cache and cacheable:
+            cached = self._get_cache(name, params, identity)
             if cached is not None:
-                tool.stats.total += 1
-                tool.stats.success += 1
-                cached.cached, cached.executed = True, False
-                cached.execution_status, cached.latency_ms = "cached", 0
                 return cached
-
-        if not tool.breaker.allow():
+        if not breaker.allow():
             return ToolResult(False, None, name, error=f"工具熔断中: {name}，请稍后重试")
 
-        started = time.monotonic()
-        cache_version = self._cache_versions.get(name, 0)
+        call_id, started, version = uuid.uuid4().hex, time.monotonic(), self._cache_versions.get(name, 0)
+        stats.total += 1
         try:
-            payload = await asyncio.wait_for(self.mcp_client.call(name, params, context),
-                                             timeout=tool.policy.timeout + 5)
-        except (MCPTransportError, MCPProtocolError, asyncio.TimeoutError) as ex:
-            tool.stats.total += 1
-            tool.stats.failed += 1
-            tool.stats.consecutive_fails += 1
-            tool.breaker.record_failure()
-            error = "MCP 调用超时，执行结果未确认" if isinstance(ex, asyncio.TimeoutError) else str(ex)
-            return ToolResult(False, None, name, error=error, execution_status="unknown")
+            response = await asyncio.wait_for(self.host.call(name, params, identity=identity, timeout=settings.timeout),
+                                              timeout=settings.timeout + 5)
+        except (MCPError, asyncio.TimeoutError) as ex:
+            stats.failures += 1
+            stats.consecutive_fails += 1
+            breaker.record_failure()
+            error = str(ex) if isinstance(ex, MCPError) else "MCP 调用超时，执行结果未确认"
+            logger.warning("工具调用未完成 tool=%s request_id=%s: %s", name, identity.get("request_id"), error)
+            return ToolResult(False, None, name, error=error, status="unknown", server=self.tools[name].server,
+                              call_id=call_id)
 
+        latency = (time.monotonic() - started) * 1000
+        stats.answered += 1
+        stats.total_latency_ms += latency
+        stats.consecutive_fails = 0
+        breaker.record_success()
+        text = "\n".join(block.text for block in response.content if isinstance(block, TextContent))
         result = ToolResult(
-            success=payload["success"], data=payload["data"], tool_name=name, error=payload["error"],
-            executed=payload["executed"], execution_status=payload["execution_status"],
-            receipt=payload["receipt"], latency_ms=(time.monotonic() - started) * 1000,
-            reranked=payload["reranked"], retrievals=payload["retrievals"],
+            success=not response.isError, tool_name=name, server=self.tools[name].server, call_id=call_id,
+            data=None if response.isError else (response.structuredContent if response.structuredContent is not None else text),
+            error=(text or "工具返回错误") if response.isError else "",
+            status="error" if response.isError else "succeeded",
+            completed_at=datetime.now(timezone.utc).isoformat(), meta=dict(response.meta or {}), latency_ms=latency,
         )
-        tool.stats.total += 1
-        if result.executed:
-            tool.stats.executed += 1
-            tool.stats.total_latency_ms += result.latency_ms
-        if result.execution_status == "refused":
-            tool.stats.refused += 1
-            tool.stats.consecutive_fails = 0
-            tool.breaker.record_success()
+        if response.isError:
+            stats.errors += 1
             return result
-        if not result.success:
-            tool.stats.failed += 1
-            if result.executed:
-                tool.stats.consecutive_fails += 1
-                tool.breaker.record_failure()
-            return result
-
-        tool.stats.success += 1
-        tool.stats.consecutive_fails = 0
-        tool.breaker.record_success()
-        if tool.policy.invalidates_cache_for:
-            self._invalidate_caches(tool.policy.invalidates_cache_for)
+        for pattern in settings.invalidates:
+            self._invalidate_caches(pattern)
         # 缓存失效前发出的调用可能返回旧结果，跳过回写。
-        if tool.policy.cache_ttl > 0 and cache_version == self._cache_versions.get(name, 0):
-            self._set_cache(name, params, result, tool.policy.cache_ttl, context)
+        if cacheable and version == self._cache_versions.get(name, 0):
+            self._set_cache(name, params, identity, result, settings.cache_ttl)
         return result
 
     # ── 缓存 ──────────────────────────────────────────────────────────────────
 
-    def _invalidate_caches(self, names: tuple[str, ...]) -> None:
-        for name in names:
-            self._cache_versions[name] = self._cache_versions.get(name, 0) + 1
-        for key in list(self._cache):
-            if key[0] in names:
-                del self._cache[key]
+    def _invalidate_caches(self, pattern: str) -> None:
+        for name in self.tools:
+            if fnmatch.fnmatchcase(name, pattern):
+                self._cache_versions[name] = self._cache_versions.get(name, 0) + 1
+        for key in [key for key in self._cache if fnmatch.fnmatchcase(key[0], pattern)]:
+            del self._cache[key]
 
     @staticmethod
-    def _cache_key(name: str, params: Dict, context: Dict[str, Any]) -> tuple[str, str]:
-        # 缓存按用户与会话隔离；调用编号和对话原文不影响结果。
-        scope = {key: context.get(key) for key in ("user_id", "conv_id")}
+    def _cache_key(name: str, params: Dict, identity: Dict[str, str]) -> tuple[str, str]:
+        # 缓存按用户与会话隔离；请求编号不影响结果。
+        scope = {key: identity.get(key) for key in ("user_id", "conv_id")}
         payload = json.dumps({"params": params, "scope": scope}, sort_keys=True, ensure_ascii=False)
         return name, hashlib.sha256(payload.encode()).hexdigest()
 
-    def _get_cache(self, name, params, context):
-        key = self._cache_key(name, params, context)
+    def _get_cache(self, name, params, identity) -> Optional[ToolResult]:
+        key = self._cache_key(name, params, identity)
         if key in self._cache:
             result, expires = self._cache[key]
             if time.monotonic() < expires:
-                return copy.deepcopy(result)
+                cached = copy.deepcopy(result)
+                cached.status, cached.latency_ms = "cached", 0
+                return cached
             del self._cache[key]
         return None
 
-    def _set_cache(self, name, params, result, ttl, context):
+    def _set_cache(self, name, params, identity, result, ttl):
         if len(self._cache) >= 5000:
             for key in list(self._cache)[:1250]:
                 del self._cache[key]
-        self._cache[self._cache_key(name, params, context)] = (copy.deepcopy(result), time.monotonic() + ttl)
+        self._cache[self._cache_key(name, params, identity)] = (copy.deepcopy(result), time.monotonic() + ttl)
 
     def get_stats(self) -> Dict[str, Any]:
         return {
             name: {
-                "total": t.stats.total,
-                "refused": t.stats.refused,
-                "success_rate": round(t.stats.success_rate, 3),
-                "avg_latency_ms": round(t.stats.avg_latency_ms, 1),
-                "consecutive_fails": t.stats.consecutive_fails,
-                "circuit_state": t.breaker.state.value,
+                "total": stats.total,
+                "errors": stats.errors,
+                "failures": stats.failures,
+                "success_rate": round(stats.success_rate, 3),
+                "avg_latency_ms": round(stats.avg_latency_ms, 1),
+                "consecutive_fails": stats.consecutive_fails,
+                "circuit_state": self._breakers[name].state.value,
             }
-            for name, t in self._tools.items()
+            for name, stats in self._stats.items()
         }

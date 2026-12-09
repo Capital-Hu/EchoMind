@@ -1,6 +1,7 @@
 """验证官方工具实际写入、严格重放及判分；不调用模型，不充当评测题库。"""
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,9 +11,9 @@ from tau2.data_model.message import Message, ToolMessage
 from tau2.domains.retail.environment import get_environment, get_tasks
 from tau2.evaluator.evaluator_env import EnvironmentEvaluator
 
-from evaluation.retail import catalog
 from evaluation.run import report
-from tooling.mcp_client import ToolMCPClient
+from evaluation.runtime import SERVER, permissions
+from tooling.mcp_host import MCPHost, ServerConfig
 
 
 class RetailTests(unittest.IsolatedAsyncioTestCase):
@@ -20,26 +21,25 @@ class RetailTests(unittest.IsolatedAsyncioTestCase):
         task = next(t for t in get_tasks('train') if t.id == '0')
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            policies = catalog(get_environment())
-            client = ToolMCPClient(log_dir=directory, catalog=policies,
-                server_args=['-m', 'evaluation.retail'],
-                server_env={'ECHOMIND_EVAL_DIR': temp, 'TAU2_DATA_DIR': os.environ['TAU2_DATA_DIR']})
+            server = ServerConfig(SERVER, sys.executable, ('-m', 'evaluation.retail'),
+                                  {'ECHOMIND_EVAL_DIR': temp, 'TAU2_DATA_DIR': os.environ['TAU2_DATA_DIR']})
+            host = MCPHost({SERVER: server}, log_dir=directory)
+            identity = dict(user_id='test', conv_id='test', request_id='test')
             try:
-                await client.start()
+                await host.start()
+                # 官方写操作的标注变成 readOnlyHint=False，并且只给前台、执行前审核。
+                rules = permissions(get_environment())
+                writes = {name for name, tool in host.tools.items() if not tool.read_only}
+                self.assertTrue(writes)
+                self.assertTrue(all(rules.allows('concierge', name) for name in writes))
+                self.assertFalse(any(rules.allows('investigator', name) for name in writes))
                 # Execute official reference actions only to verify plumbing and scoring.
-                for i, action in enumerate(task.evaluation_criteria.actions):
-                    role = policies[action.name].scopes[0]
-                    response = await client.call(action.name, action.arguments, dict(
-                        user_id='test', conv_id='test', request_id='test',
-                        agent_type=role, tool_use_id=f'test-{i}'))
-                    self.assertTrue(response['success'], response['error'])
-                self.assertNotEqual(client.server_pid, os.getpid())
-                write = next(name for name, policy in policies.items() if policy.review)
-                denied = await client.call(write, {}, dict(user_id='test', conv_id='test', request_id='test',
-                                                          agent_type='investigator', tool_use_id='denied'))
-                self.assertEqual(denied['execution_status'], 'rejected')
+                for action in task.evaluation_criteria.actions:
+                    response = await host.call(f'mcp__{SERVER}__{action.name}', action.arguments,
+                                               identity=identity, timeout=30)
+                    self.assertFalse(response.isError, response.content)
             finally:
-                await client.close()
+                await host.close()
             messages = [TypeAdapter(Message).validate_json(line)
                         for line in (directory/'tools.jsonl').read_text().splitlines()]
             replay = get_environment()

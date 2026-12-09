@@ -160,22 +160,6 @@ class KnowledgeBase:
         """异步获取文档片段数量。"""
         return await asyncio.to_thread(self._collection.count)
 
-    # ── MCP 工具 handler ─────────────────────────────────────────────────────
-
-    async def search_handler(self, params: Dict[str, Any], context: Any) -> List[Dict]:
-        """
-        作为 MCP 工具的 handler 注册。
-
-        MCPToolManager.register(Tool(
-            name="knowledge_search",
-            handler=kb.search_handler,
-            ...
-        ))
-        """
-        query = params.get("query", "")
-        top_k = params.get("top_k", 3)
-        return await self.search_async(query, top_k=top_k)
-
     # ── 内部方法 ──────────────────────────────────────────────────────────────
 
     def _chunk_text(self, text: str, chunk_size: int = 500) -> List[str]:

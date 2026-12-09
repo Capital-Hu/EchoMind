@@ -1,7 +1,6 @@
 """Agent 角色定义。
 
-每个角色的 MCP 工具权限由 tooling/mcp_protocol.py 中的 scope 决定，并在 MCP Server 端强制校验；
-这里只定义角色职责、提示词和循环上限。
+每个角色能用哪些 MCP 工具由 agents/permissions.py 决定；这里只定义角色职责、提示词和循环上限。
 """
 from dataclasses import dataclass
 

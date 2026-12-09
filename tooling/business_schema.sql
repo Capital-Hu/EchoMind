@@ -70,7 +70,6 @@ CREATE TABLE IF NOT EXISTS returns (
     status TEXT NOT NULL CHECK(status = 'submitted'),
     refund_status TEXT NOT NULL CHECK(refund_status = 'not_issued'),
     submitted_request_id TEXT NOT NULL,
-    confirmation_message TEXT NOT NULL,
     created_at TEXT NOT NULL,
     FOREIGN KEY(order_id, item_id) REFERENCES order_items(order_id, item_id)
 );

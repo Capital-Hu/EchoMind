@@ -1,5 +1,4 @@
 import asyncio
-import copy
 import json
 import tempfile
 import unittest
@@ -46,13 +45,11 @@ class ProblemRecordFixture(unittest.IsolatedAsyncioTestCase):
 class ProblemRecordTests(ProblemRecordFixture):
     def tool_trace(self, **changes):
         trace = {
-            "tool_name": "order_get", "tool_use_id": "tool-1", "agent_type": "investigator",
-            "input": {"order_id": "ORD-DEMO-1001"}, "success": True,
-            "executed": True, "cached": False, "execution_status": "succeeded", "transport": "stdio",
+            "tool_name": "mcp__business__order_get", "tool_use_id": "tool-1", "agent_type": "investigator",
+            "input": {"order_id": "ORD-DEMO-1001"}, "success": True, "error": "",
+            "status": "succeeded", "source": "mcp", "server": "business",
+            "call_id": "mcp-1", "completed_at": "2026-10-31T22:00:00+00:00", "meta": {},
             "result": {"success": True, "data": {"order": {"status": "delivered"}}, "error": ""},
-            "receipt": {"tool_name": "order_get", "tool_use_id": "tool-1", "agent_type": "investigator",
-                        "call_id": "mcp-1", "request_id": "r1", "user_id": "user", "conv_id": "chat",
-                        "server_pid": 123, "transport": "stdio", "completed_at": "2026-10-31T22:00:00+00:00"},
         }
         trace.update(changes)
         return trace
@@ -65,7 +62,8 @@ class ProblemRecordTests(ProblemRecordFixture):
         fact = result.record["verified_facts"][0]
         self.assertEqual(fact["data"], trace["result"]["data"])
         self.assertEqual(fact["source"], "mcp_tool")
-        self.assertEqual(fact["observed_at"], trace["receipt"]["completed_at"])
+        self.assertEqual(fact["observed_at"], trace["completed_at"])
+        self.assertEqual((fact["server"], fact["request_id"]), ("business", "r1"))
         self.assertEqual(result.record["facts"], record["facts"])
         self.assertNotIn("到账", json.dumps(fact, ensure_ascii=False))
         restarted = ProblemRecordStore(self.path).active("user", "chat")
@@ -75,17 +73,12 @@ class ProblemRecordTests(ProblemRecordFixture):
                                            tool_traces=[trace], request_id="r1")
         self.assertEqual(len(replay.record["verified_facts"]), 1)
 
-    async def test_failed_unknown_cached_empty_or_other_user_results_do_not_become_facts(self):
+    async def test_failed_unknown_cached_empty_or_local_results_do_not_become_facts(self):
         record = await self.begin()
-        cases = [{"success": False}, {"execution_status": "unknown"}, {"execution_status": "rejected"},
-                 {"execution_status": "cached", "cached": True, "executed": False}, {"transport": "none"},
+        cases = [{"success": False}, {"status": "unknown"}, {"status": "rejected"}, {"status": "error"},
+                 {"status": "cached"}, {"source": "local"}, {"call_id": ""}, {"completed_at": ""},
                  {"result": {"success": True, "data": [], "error": ""}},
                  {"result": {"success": False, "data": {"order": {}}, "error": "降级资料"}}]
-        for key, value in (("user_id", "other"), ("conv_id", "other"), ("request_id", "other"),
-                           ("tool_name", "return_submit"), ("tool_use_id", "other")):
-            receipt = copy.deepcopy(self.tool_trace()["receipt"])
-            receipt[key] = value
-            cases.append({"receipt": receipt})
         for changes in cases:
             with self.subTest(changes=changes):
                 result = await self.manager.finish("user", "chat", record, "声称成功", ["investigator", "concierge"],
@@ -112,8 +105,8 @@ class ProblemRecordTests(ProblemRecordFixture):
         record = await self.begin()
         traces = []
         for index in range(16):
-            trace = self.tool_trace(result={"success": True, "data": {"content": "长资料" * 9000}, "error": ""})
-            trace["receipt"]["call_id"] = f"mcp-{index}"
+            trace = self.tool_trace(result={"success": True, "data": {"content": "长资料" * 9000}, "error": ""},
+                                    call_id=f"mcp-{index}")
             traces.append(trace)
         result = await self.manager.finish("user", "chat", record, "回复", ["investigator", "concierge"], tool_traces=traces, request_id="r1")
         self.assertFalse(result.error)
@@ -130,8 +123,8 @@ class ProblemRecordTests(ProblemRecordFixture):
         record["taken_steps"] = [{"action": "操作" * 150, "evidence": "原话" * 150} for _ in range(12)]
         traces = []
         for index in range(12):
-            trace = self.tool_trace(input={"query": "查询" * 1000}, result={"success": True, "data": {"content": "内容" * 3000}})
-            trace["receipt"]["call_id"] = f"mcp-{index}"
+            trace = self.tool_trace(input={"query": "查询" * 1000}, result={"success": True, "data": {"content": "内容" * 3000}},
+                                    call_id=f"mcp-{index}")
             traces.append(trace)
         result = await self.manager.finish("user", "chat", record, "回复", ["investigator", "concierge"], tool_traces=traces, request_id="r1")
         self.assertFalse(result.error)

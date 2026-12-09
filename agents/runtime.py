@@ -1,9 +1,10 @@
-"""多 Agent 运行时：前台 Agent 通过工具调用委派只读子 Agent，写操作执行前由 Reviewer 审核。
+"""多 Agent 运行时：前台 Agent 通过工具调用委派只读子 Agent，写操作执行前经过 hook 和 Reviewer。
 
 - concierge：唯一与用户对话、唯一能调用写工具；用 delegate 把子任务交给子 Agent。
 - investigator / researcher：只拿到 concierge 写的 task，看不到对话；只读工具，不能再委派。
-- reviewer：运行时在审核类写工具执行前强制调用，模型无法跳过；审核失败即拒绝执行。
-所有 Agent 共享一次用户请求的模型调用预算。
+- 工具执行前（PreToolUse）：先运行匹配的 hook（确定性代码），再对需要审核的工具强制调用 reviewer，
+  模型无法跳过；任何一步拒绝，工具都不会被调用。
+每个角色能用哪些工具由 permissions 决定。所有 Agent 共享一次用户请求的模型调用预算。
 """
 import json
 import logging
@@ -14,7 +15,9 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from agents import events
+from agents.hooks import Hook
 from agents.loop import AgentLoop, AgentLoopError, AgentRun, LocalTool, ToolOutcome, Toolbox, TurnBudget, Usage
+from agents.permissions import Permissions
 from agents.roles import CONCIERGE, REVIEWER, ROLES, SUBAGENTS, AgentSpec
 
 logger = logging.getLogger(__name__)
@@ -44,11 +47,12 @@ class TurnResult:
 
 
 class AgentRuntime:
-    def __init__(self, client, model: str, tool_manager, *, policy: str, skills=None,
-                 handoff_tools: Iterable[str] = ("handoff_create",), turn_llm_budget: int = 24,
-                 clock: Optional[Callable[[], datetime]] = None):
+    def __init__(self, client, model: str, tool_manager, *, permissions: Permissions, policy: str, skills=None,
+                 hooks: Iterable[Hook] = (), handoff_tools: Iterable[str] = ("mcp__business__handoff_create",),
+                 turn_llm_budget: int = 24, clock: Optional[Callable[[], datetime]] = None):
         """clock 提供写进 system prompt 的当前时间；评测环境有自己的模拟时间，不传。"""
         self.client, self.model, self.tool_manager = client, model, tool_manager
+        self.permissions, self.hooks = permissions, tuple(hooks)
         self.policy, self.skills = policy, skills
         self.handoff_tools = frozenset(handoff_tools)
         self.turn_llm_budget = turn_llm_budget
@@ -67,8 +71,8 @@ class AgentRuntime:
                    "agent_type": CONCIERGE.name, "user_message": message, "previous_reply": previous_reply}
         dialogue = _dialogue(history, message)
 
-        async def guard(name, params, ctx):
-            return await self._review(name, params, ctx, dialogue, budget)
+        async def pre_tool_use(name, params, ctx):
+            return await self._pre_tool_use(name, params, ctx, dialogue, budget)
 
         local = []
         delegable = self._delegable()
@@ -76,14 +80,14 @@ class AgentRuntime:
             local.append(self._delegate_tool(delegable, budget))
         if self._skill_tool(CONCIERGE.name):
             local.append(self._skill_tool(CONCIERGE.name))
-        toolbox = Toolbox(CONCIERGE.name, self.tool_manager, local, guard)
+        toolbox = Toolbox(CONCIERGE.name, self.tool_manager, self.permissions, local, pre_tool_use)
         system = self._system(CONCIERGE, memory_text=memory_text, delegable=delegable)
         run = await self._run(CONCIERGE, toolbox, budget, reserve=0, task=message,
                               messages=dialogue, system=system, context=context)
         runs = _flatten_runs(run)
         # 子 Agent 和审核的执行已展开到 agent_runs，这里只保留指向关系，避免重复嵌套。
         traces = [{key: value for key, value in trace.items() if key not in ("subagent", "review")}
-                  for item in runs for trace in item["tool_traces"] if trace["transport"] == "stdio"]
+                  for item in runs for trace in item["tool_traces"] if trace["source"] == "mcp"]
         usage = Usage()
         for item in runs:
             usage.add(Usage(**item["usage"]))
@@ -158,7 +162,8 @@ class AgentRuntime:
 
     def _delegable(self) -> List[AgentSpec]:
         """有可用工具的子 Agent 才能被委派（例如没有知识库工具的环境不提供 researcher）。"""
-        return [spec for spec in SUBAGENTS if self.tool_manager.definitions(spec.name)]
+        return [spec for spec in SUBAGENTS
+                if any(self.permissions.allows(spec.name, name) for name in self.tool_manager.tools)]
 
     def _delegate_tool(self, delegable: List[AgentSpec], budget: TurnBudget) -> LocalTool:
         specs = {spec.name: spec for spec in delegable}
@@ -166,8 +171,8 @@ class AgentRuntime:
         async def handler(params, ctx) -> ToolOutcome:
             spec = specs[params["agent"]]
             run = await self._run_subagent(spec, params["task"], ctx, budget)
-            return ToolOutcome(run.success, data=run.output or None, error=run.error, executed=True,
-                               execution_status="succeeded" if run.success else "failed", subagent=run)
+            return ToolOutcome(run.success, data=run.output or None, error=run.error,
+                               status="succeeded" if run.success else "error", subagent=run)
 
         return LocalTool({
             "name": "delegate",
@@ -184,12 +189,30 @@ class AgentRuntime:
         context = {**parent_ctx, "agent_type": spec.name, "user_message": "", "previous_reply": ""}
         context.pop("tool_use_id", None)
         local = [self._skill_tool(spec.name)] if self._skill_tool(spec.name) else []
-        toolbox = Toolbox(spec.name, self.tool_manager, local)
+        toolbox = Toolbox(spec.name, self.tool_manager, self.permissions, local)
         return await self._run(spec, toolbox, budget, reserve=1, task=task,
                                messages=[{"role": "user", "content": task}],
                                system=self._system(spec), context=context)
 
-    # ── Reviewer：写操作前的强制审核 ──────────────────────────────────────────
+    # ── PreToolUse：hook 与 Reviewer ──────────────────────────────────────────
+
+    async def _pre_tool_use(self, name, params, ctx, dialogue, budget) -> tuple[bool, str, Optional[AgentRun]]:
+        for hook in self.hooks:
+            if not hook.matches(name):
+                continue
+            try:
+                reason = await hook.check(name, params, ctx)
+            except Exception:
+                logger.exception("hook 执行失败 request_id=%s tool=%s", ctx["request_id"], name)
+                reason = "执行前检查失败"
+            if reason:
+                events.emit({"type": "hook", "tool": name, "allowed": False, "reason": reason})
+                logger.info("hook 拒绝 request_id=%s tool=%s reason=%s", ctx["request_id"], name, reason)
+                return False, f"执行前检查未通过：{reason}", None
+        if self.permissions.needs_review(name):
+            approved, reason, run = await self._review(name, params, ctx, dialogue, budget)
+            return approved, "" if approved else f"审核未通过：{reason}", run
+        return True, "", None
 
     async def _review(self, name, params, ctx, dialogue, budget) -> tuple[bool, str, AgentRun]:
         transcript = "\n".join(f"{row['role']}: {_text(row['content'])}" for row in dialogue[-7:])
@@ -206,7 +229,8 @@ class AgentRuntime:
         return approved, reason, run
 
     def _tool_description(self, name: str) -> str:
-        return next((d["description"] for d in self.tool_manager.definitions(CONCIERGE.name) if d["name"] == name), "")
+        tool = self.tool_manager.tools.get(name)
+        return tool.description if tool else ""
 
     # ── load_skill ────────────────────────────────────────────────────────────
 
@@ -219,7 +243,7 @@ class AgentRuntime:
             skill = self.skills.get(params["skill"], role)
             if skill is None:
                 return ToolOutcome(False, error="该规范不存在或当前角色不可读取")
-            return ToolOutcome(True, data=skill.content, executed=True, execution_status="succeeded")
+            return ToolOutcome(True, data=skill.content, status="succeeded")
 
         return LocalTool({
             "name": "load_skill",
